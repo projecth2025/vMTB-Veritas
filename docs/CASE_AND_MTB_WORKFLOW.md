@@ -49,16 +49,22 @@ same element; `useRolePrefix()` supplies the right prefix to every internal
 `linkedClinicianId` for an SDC, otherwise the signed-in user's own id — and
 `CasesContext`'s `userId` is now this value, not the raw signed-in id, so an
 SDC's case/MTB reads and writes attribute to the linked clinician. A
-separate `ownUserId` (always the raw signed-in id) is kept for the two
-places ownership is genuinely personal, not delegated: joining/leaving an
-MTB by invite code (`mtb_members`) — an SDC's own membership must not
-silently enroll the clinician too.
+separate `ownUserId` (always the raw signed-in id) is kept for the places
+ownership is genuinely personal, not delegated: reading *your own* membership
+rows (`mtb_members`) — an SDC's own membership must not silently enroll the
+clinician too. Joining and leaving themselves now go through the
+`join_mtb_by_code()` / `leave_mtb()` SECURITY DEFINER RPCs (issue #92), which
+use `auth.uid()` server-side — the same value `ownUserId` stands in for in
+the client.
 
 **Server-side enforcement**: RLS `RESTRICTIVE` policies back the two
 UI-level restrictions that matter for data integrity — SDC cannot insert
 into `case_opinions`/`case_questions`; MTB Expert cannot insert into `mtbs`
 (create) or `mtb_cases` (add case to MTB) — even via a direct API call
-bypassing the UI. Full policy detail: "Row Level Security" in
+bypassing the UI. Since issue #92 the same is true of MTB membership:
+`mtb_members` is RLS-on with owner-only writes, and joining/leaving happen
+through `join_mtb_by_code()` / `leave_mtb()` rather than a client INSERT or
+DELETE. Full policy detail: "Row Level Security" in
 `docs/DATABASE_SCHEMA.md`.
 
 **`effectiveOwnerId` has a database counterpart, and RLS policies must use

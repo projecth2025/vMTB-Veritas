@@ -975,8 +975,10 @@ gcloud run services describe stt-service --project YOUR_PROJECT_ID \
     ALL guards pass: running past a 10-min boot grace, no `/start-jitsi`
     poll within 10 min (`jitsi_vm_activity` ledger), no meeting-session
     heartbeat within 3 min, and under 1 MB of VM network traffic in the last
-    10 min (Cloud Monitoring — the one signal a browser can't fake while
-    `meeting_sessions` has RLS off); any unreadable signal means skip, never
+    10 min (Cloud Monitoring — the one signal a browser can't fake;
+    `meeting_sessions` had no client write restriction until issue #92 made
+    it RLS-on with the heartbeat behind a ticket-gated Edge Function, which
+    this check backstops); any unreadable signal means skip, never
     stop. The backend's SA needs `roles/monitoring.viewer` for the traffic
     check — see `docs/JITSI_VM_OPERATIONS.md`.
     One-time job (enable Cloud Scheduler API if prompted):

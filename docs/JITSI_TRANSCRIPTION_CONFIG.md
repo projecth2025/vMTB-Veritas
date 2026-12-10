@@ -90,7 +90,9 @@ No change is required on the JVB side for the end-of-meeting path.
 ## 5. Mapping the meeting back to an MTB (follow-up)
 
 In the MVP, `mtb_id` stays NULL: the pipeline only knows the JVB meeting id, and
-`meeting_sessions`/`mtb_id` are stored by `meetingAnalytics.ts` under the *room
+`meeting_sessions`/`mtb_id` are written (since issue #92, server-side by the
+`meeting_participant_identity` Edge Function from the join ticket, on
+`meetingAnalytics.ts`'s behalf) under the *room
 name*, not the conference id. To populate `mtb_id` later, pick one of:
 
 1. **Prosody room metadata** — the conference can include structured
