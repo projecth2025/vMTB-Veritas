@@ -44,7 +44,9 @@
 -- Realtime half to this (unlike issue #91).
 --
 -- DEPLOY ORDER -- this file is applied LAST, or meetings break:
---   1. apply 20261210_issue92_leave_mtb_rpc.sql   (additive, anytime)
+--   1. apply the additive migrations, anytime:
+--      20261210_issue92_leave_mtb_rpc.sql
+--      20261210_issue92_join_ticket_owner_gate.sql
 --   2. deploy the meeting_participant_identity Edge Function
 --   3. deploy jitsi-frontend
 --   4. deploy main

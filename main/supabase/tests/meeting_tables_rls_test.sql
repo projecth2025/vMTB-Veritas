@@ -1,7 +1,8 @@
 -- Scenario tests for 20261210_issue92_meeting_tables_rls.sql (RLS on
--- meeting_sessions, meeting_participants and mtb_members) plus the two
--- membership RPCs it leans on (join_mtb_by_code from 20261010_p1, leave_mtb
--- from 20261210 part 1), run against a database without leaving any trace:
+-- meeting_sessions, meeting_participants and mtb_members) plus the issue #92
+-- server paths it leans on (join_mtb_by_code from 20261010_p1, leave_mtb
+-- and the join-ticket owner gate from 20261210), run against a database
+-- without leaving any trace:
 -- the migrations and this block run inside one transaction, and the block
 -- ends by raising TEST_RESULTS <json>, which aborts it -- seeing that ERROR
 -- (with no assertion failure before it) is a PASS; any other error is a
@@ -15,11 +16,12 @@
 --   supabase start            (once)
 --   { echo "BEGIN;"; \
 --     cat ../migrations/20261210_issue92_leave_mtb_rpc.sql; \
+--     cat ../migrations/20261210_issue92_join_ticket_owner_gate.sql; \
 --     cat ../migrations/20261210_issue92_meeting_tables_rls.sql; \
 --     cat meeting_tables_rls_test.sql; echo "ROLLBACK;"; } > /tmp/run.sql
 --   supabase db query -f /tmp/run.sql
 --
--- (Once both migrations are applied, run just "BEGIN;" + this file +
+-- (Once the migrations are applied, run just "BEGIN;" + this file +
 -- "ROLLBACK;")
 --
 -- Needs a Supabase-shaped database: `auth.uid()`, the `request.jwt.claims`
@@ -27,7 +29,7 @@
 -- below. Every row is rolled back with everything else.
 --
 -- The issue's "Done when" is T3/T4 (a signed-in user who isn't in an MTB
--- gets zero rows from all three tables) and T5-T10 (the flows that must keep
+-- gets zero rows from all three tables) and T5-T11 (the flows that must keep
 -- working: meetings, adding and removing members, and the service-role
 -- writers behind the Edge Functions and the backends).
 --
@@ -41,11 +43,13 @@ DECLARE
     owner CONSTANT uuid    := '9edb105e-6319-4cb1-a200-ec517144716f';
     member CONSTANT uuid   := '7c1f5b6a-9d24-4e11-8f77-2b0a5c9e1d31';
     outsider CONSTANT uuid := 'b4a2e7d0-51c8-4a93-9c66-8e1f0a3b7d52';
+    sdc CONSTANT uuid      := 'a5b6c7d8-e9f0-4a1b-8c2d-3e4f5a6b7c8d';
     board CONSTANT uuid    := 'c0e1d2a3-b4f5-4697-8899-aabbccddeeff';
     other_board CONSTANT uuid := 'd1f2e3a4-b5c6-4789-9012-3456789abcde';
     session CONSTANT uuid  := 'e2a3b4c5-d6f7-4890-8123-456789abcdef';
     err text := '';
     n   integer := -1;
+    v_token text := '';
 BEGIN
     -- ---------------------------------------------------------------------
     -- Fixture (as the table owner, so RLS does not apply to the seeding).
@@ -477,6 +481,97 @@ BEGIN
     ASSERT err LIKE '%permission denied%', format('T10 anon leave_mtb: %s', err);
 
     res := res || jsonb_build_object('T10_leave_mtb', 'ok');
+
+    -- ---------------------------------------------------------------------
+    -- T11 the join-ticket gate (create_meeting_join_ticket): starting a
+    --     meeting still works, and since this issue the owner half reads
+    --     effective_owner_id() while membership and identity stay personal.
+    --     The gate is what stands between any logged-in account and a
+    --     meeting on a board it has no relation to.
+    -- ---------------------------------------------------------------------
+    -- The SDC fixture: linked to `owner`, so effective_owner_id() = owner
+    -- and the board under test is "theirs" the same way refetchMTBs lists
+    -- it. Server-side writer (postgres), so the identity-column guard lets
+    -- the link through; the CHECKs want role + link set together.
+    INSERT INTO public.profiles (id, full_name, role, linked_clinician_id)
+    VALUES (sdc, 'issue92-sdc', 'site_data_coordinator', owner);
+
+    -- A member of the board mints (outsider joined it in T9).
+    PERFORM set_config('request.jwt.claims',
+                       json_build_object('sub', outsider, 'role', 'authenticated')::text, true);
+    SET LOCAL ROLE authenticated;
+    v_token := public.create_meeting_join_ticket(board, 'issue92-room');
+    RESET ROLE;
+    ASSERT v_token IS NOT NULL AND length(v_token) = 64,
+        format('T11 member mint: token=%s, want 64 hex chars', left(coalesce(v_token, ''), 20));
+
+    -- No relation to the other board -> refused, so the gate still closes.
+    err := '';
+    SET LOCAL ROLE authenticated;
+    BEGIN
+        PERFORM public.create_meeting_join_ticket(other_board, 'issue92-room');
+        err := 'accepted';
+    EXCEPTION WHEN OTHERS THEN err := SQLERRM;
+    END;
+    RESET ROLE;
+    ASSERT err LIKE '%Not a member of this MTB%', format('T11 minting an unrelated board: %s', err);
+
+    -- The SDC mints for the board their linked clinician owns -- the whole
+    -- point of the gate change in 20261210_issue92_join_ticket_owner_gate.
+    PERFORM set_config('request.jwt.claims',
+                       json_build_object('sub', sdc, 'role', 'authenticated')::text, true);
+    SET LOCAL ROLE authenticated;
+    v_token := public.create_meeting_join_ticket(board, 'issue92-room');
+    RESET ROLE;
+    ASSERT v_token IS NOT NULL AND length(v_token) = 64,
+        format('T11 SDC mint for the linked clinician''s board: token=%s',
+               left(coalesce(v_token, ''), 20));
+
+    -- ... and the ticket still records the SDC, not the clinician: only the
+    -- authorization check moved, identity stays auth.uid(). (meeting_join_tickets
+    -- has RLS on with no policies; read as the table owner after RESET ROLE.)
+    ASSERT (SELECT user_id FROM public.meeting_join_tickets WHERE token = v_token) = sdc,
+        'T11 the ticket must bind the caller, not the effective owner';
+
+    -- Membership is personal: `member` left the board in T10, so the gate
+    -- closes for them even though the owner half now exists.
+    PERFORM set_config('request.jwt.claims',
+                       json_build_object('sub', member, 'role', 'authenticated')::text, true);
+    err := '';
+    SET LOCAL ROLE authenticated;
+    BEGIN
+        PERFORM public.create_meeting_join_ticket(board, 'issue92-room');
+        err := 'accepted';
+    EXCEPTION WHEN OTHERS THEN err := SQLERRM;
+    END;
+    RESET ROLE;
+    ASSERT err LIKE '%Not a member of this MTB%', format('T11 left-member mint: %s', err);
+
+    -- No JWT -> refused before anything else.
+    err := '';
+    PERFORM set_config('request.jwt.claims', '{"role":"authenticated"}'::text, true);
+    SET LOCAL ROLE authenticated;
+    BEGIN
+        PERFORM public.create_meeting_join_ticket(board, 'issue92-room');
+        err := 'accepted';
+    EXCEPTION WHEN OTHERS THEN err := SQLERRM;
+    END;
+    RESET ROLE;
+    ASSERT err LIKE '%Not authenticated%', format('T11 mint without a JWT: %s', err);
+
+    -- And anon cannot reach it at all (EXECUTE revoked in 20261001).
+    err := '';
+    PERFORM set_config('request.jwt.claims', '{"role":"anon"}'::text, true);
+    SET LOCAL ROLE anon;
+    BEGIN
+        PERFORM public.create_meeting_join_ticket(board, 'issue92-room');
+        err := 'accepted';
+    EXCEPTION WHEN OTHERS THEN err := SQLERRM;
+    END;
+    RESET ROLE;
+    ASSERT err LIKE '%permission denied%', format('T11 anon mint: %s', err);
+
+    res := res || jsonb_build_object('T11_join_ticket_gate', 'ok');
     res := res || jsonb_build_object('passed', true);
 
     RAISE EXCEPTION 'TEST_RESULTS %', res;

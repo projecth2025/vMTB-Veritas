@@ -73,3 +73,7 @@ From RLS on the meeting and membership tables (2026-12-10, issue #92).
   Re-opens all three tables to any client holding the anon key.
 - `20261210_issue92_leave_mtb_rpc_rollback.sql` — drops `leave_mtb()`. Run it
   only once main/ is rolled back too, or `leaveMTB` starts failing.
+- `20261210_issue92_join_ticket_owner_gate_rollback.sql` — puts
+  `create_meeting_join_ticket`'s owner check back on `auth.uid()`, so an SDC
+  can mint a ticket only for a board they personally own or joined rather
+  than for their linked clinician's board.

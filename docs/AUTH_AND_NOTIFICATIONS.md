@@ -247,7 +247,10 @@ Meetings have the same problem from the other side: `jitsi-frontend` has no
 login (anon key, `persistSession: false`) and the Jitsi prejoin name is
 freely editable, so nothing it says about who joined can be trusted. The
 authenticated main app mints an opaque ticket
-(`create_meeting_join_ticket`), the ticket rides on the meeting URL, and this
+(`create_meeting_join_ticket` — only the board's owner or a member can
+mint, with the owner half reading `effective_owner_id()` since issue #92;
+the token always records the caller, never the effective owner), the ticket
+rides on the meeting URL, and this
 Edge Function — service-role key, `main/supabase/functions/
 meeting_participant_identity/` — is the only thing that turns it back into an
 identity. Actions (all take the ticket, all fail soft — a meeting must be
