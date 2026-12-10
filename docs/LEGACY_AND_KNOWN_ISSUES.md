@@ -136,9 +136,11 @@ an oversight (issue #73, section 6).
 - **RLS is disabled on most Postgres tables** (originally counted as 16 of
   19; `profiles` has since been found enabled live, and `case_opinions`/
   `case_questions`/`mtbs`/`mtb_cases` were deliberately enabled 2026-09-27
-  for the new account-roles restrictions — see `docs/DATABASE_SCHEMA.md`,
-  other tables not re-checked) — access control on everything else is still
-  enforced almost entirely in application code, not the database. Full
+  for the new account-roles restrictions, and `mtb_members`,
+  `meeting_sessions`, `meeting_participants` by issue #92 on 2026-12-10 —
+  see `docs/DATABASE_SCHEMA.md`, other tables not re-checked) — access
+  control on everything else is still enforced almost entirely in
+  application code, not the database. Full
   per-table breakdown: `docs/DATABASE_SCHEMA.md`.
 - **RESOLVED 2026-09-27 — `verify_whatsapp_otp`'s deployed version was stale
   relative to the repo.** The live copy (v19, last updated 2026-09-18) never

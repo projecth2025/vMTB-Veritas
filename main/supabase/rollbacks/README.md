@@ -63,3 +63,17 @@ From the case state machine (2026-12-01, issue #68).
   write, so `processing → verified` becomes possible again (it also
   re-creates `cases_viewer_safe`, re-applying the 2026-10-10 grants that
   dropping the view would otherwise lose).
+
+From RLS on the meeting and membership tables (2026-12-10, issue #92).
+
+- `20261210_issue92_meeting_tables_rls_rollback.sql` — drops the owner/member
+  policies on `meeting_sessions`, `meeting_participants` and `mtb_members`,
+  restores the baseline dormant ones (including the `USING (true)` membership
+  read and the self-insert/self-delete clauses) and switches RLS back off.
+  Re-opens all three tables to any client holding the anon key.
+- `20261210_issue92_leave_mtb_rpc_rollback.sql` — drops `leave_mtb()`. Run it
+  only once main/ is rolled back too, or `leaveMTB` starts failing.
+- `20261210_issue92_join_ticket_owner_gate_rollback.sql` — puts
+  `create_meeting_join_ticket`'s owner check back on `auth.uid()`, so an SDC
+  can mint a ticket only for a board they personally own or joined rather
+  than for their linked clinician's board.

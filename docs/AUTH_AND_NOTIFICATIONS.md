@@ -241,6 +241,40 @@ WhatsApp-OTP forgot-password flow). These aren't dead in the sense of being
 unreachable — they're exported and could be wired up — but no page currently
 does. See `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
+### Join-ticket identity for meetings (`meeting_participant_identity`)
+
+Meetings have the same problem from the other side: `jitsi-frontend` has no
+login (anon key, `persistSession: false`) and the Jitsi prejoin name is
+freely editable, so nothing it says about who joined can be trusted. The
+authenticated main app mints an opaque ticket
+(`create_meeting_join_ticket` — only the board's owner or a member can
+mint, with the owner half reading `effective_owner_id()` since issue #92;
+the token always records the caller, never the effective owner), the ticket
+rides on the meeting URL, and this
+Edge Function — service-role key, `main/supabase/functions/
+meeting_participant_identity/` — is the only thing that turns it back into an
+identity. Actions (all take the ticket, all fail soft — a meeting must be
+joinable when the endpoint is down):
+
+- **`redeem`** → the profile's `full_name`/`profession`, to prefill the
+  prejoin box. Nothing else is returned, so a leaked ticket can't enumerate
+  an account.
+- **`bind`** → writes `meeting_participants` for that Jitsi participant id,
+  with identity read from `profiles`, never from the request. Forging
+  `display_name` changes only your own video tile, never the transcript.
+- **`session_sync`** / **`session_heartbeat`** / **`participant_leave`**
+  (issue #92) → the widget's find-or-create, 30-second heartbeat and
+  leave-tracking. These used to be direct anon-key writes into
+  `meeting_sessions` / `meeting_participants`; once those tables got RLS the
+  whole flow moved behind the one credential the widget has — its ticket —
+  and the board/room now come from the ticket rather than the page's URL
+  params. `session_heartbeat` answers `session_active: false` when the reaper
+  already ended the row, which is what tells the tab to join-or-create again.
+
+The ticket is not consumed, so a refresh or a rejoin re-binds cleanly, and it
+stays valid until `expires_at`. Full action contract: the file's header
+comment.
+
 ## Notifications
 
 Two more Supabase Edge Functions, fired by three database triggers (captured

@@ -19,9 +19,11 @@ repo is structured as a monorepo.
 
 - **[`DATABASE_SCHEMA.md`](DATABASE_SCHEMA.md)** — every Postgres table and
   view, column-by-column, plus which tables actually enforce RLS (a
-  handful; `profiles` was found enabled live on 2026-09-21, and
+  handful; `profiles` was found enabled live on 2026-09-21,
   `case_opinions`/`case_questions`/`mtbs`/`mtb_cases` were enabled
-  2026-09-27 for the account-roles feature) and a flagged
+  2026-09-27 for the account-roles feature, and
+  `meeting_sessions`/`meeting_participants`/`mtb_members` by issue #92 on
+  2026-12-10) and a flagged
   committed-secret finding.
 - **[`DOCUMENT_AI_PIPELINE.md`](DOCUMENT_AI_PIPELINE.md)** — how an uploaded
   case document becomes an anonymized, AI-summarized report: the AWS Lambda
