@@ -63,3 +63,16 @@ From the case state machine (2026-12-01, issue #68).
   write, so `processing → verified` becomes possible again (it also
   re-creates `cases_viewer_safe`, re-applying the 2026-10-10 grants that
   dropping the view would otherwise lose).
+
+From the case-table RLS pass (2026-12-10, issue #91).
+
+- `20261210_issue91_case_tables_rls_rollback.sql` — switches RLS back off on
+  `cases`, `case_documents`, `case_additional_documents`, `case_follow_ups`,
+  `case_treatment_plans`, `case_treatment_followups` and `opinion_answers`,
+  drops the owner/viewer policies this pass added and restores `cases` /
+  `case_documents` to their original `USING (true)` baseline policies.
+  Re-opens every case to any signed-in user and to the anon key, `patient_name`
+  included — a raw REST `select *` on `cases` reads it again even though the
+  app's own paths still go through `cases_viewer_safe`. Grants are untouched
+  (the migration changed none), and the `Reports.tsx` switch to the view is
+  deliberately left in place because it works either way.

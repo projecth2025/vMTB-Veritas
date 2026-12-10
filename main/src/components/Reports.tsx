@@ -260,7 +260,13 @@ export function Reports({ caseData, isOwner, onCaseChange, snapshotGeneration = 
         .select('document_name, file_name, added_generation, deleted_generation, deleted_s3_key, created_at')
         .eq('case_id', caseData.id),
       supabase.from('case_document_versions').select('document_name, version, generation, s3_key').eq('case_id', caseData.id),
-      supabase.from('cases').select('verified_snapshot').eq('id', caseData.id).maybeSingle(),
+      // cases_viewer_safe, not the raw table: this snapshot read runs precisely
+      // for a NON-owner (snapshot mode is the member path -- an owner reads the
+      // live row elsewhere), and `cases` has had RLS on since
+      // 20261210_issue91_case_tables_rls.sql with no member SELECT policy, so a
+      // raw read would come back empty for them. The view returns verified_snapshot
+      // unchanged and still masks patient_name for a non-owner.
+      supabase.from('cases_viewer_safe').select('verified_snapshot').eq('id', caseData.id).maybeSingle(),
     ]);
     if (docsRes.error) throw docsRes.error;
     if (versionsRes.error) throw versionsRes.error;
