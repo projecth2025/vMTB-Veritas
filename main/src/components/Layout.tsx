@@ -1,5 +1,5 @@
 import { ReactNode, useState, useRef, useEffect } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { LogOut, MessageSquare, Settings, ChevronDown, Bell, Upload, Archive, Compass, Sun, Moon, Monitor } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRolePrefix, roleHomePath } from './RoleRoute';
@@ -473,6 +473,25 @@ export function Layout({ children, wide = false }: LayoutProps) {
       <main className={`${wide ? 'max-w-[1440px]' : 'max-w-7xl'} mx-auto px-4 sm:px-6 lg:px-8 py-6 ${isMobile ? 'mobile-main-content' : ''}`}>
         {children}
       </main>
+
+      {/* Legal links (issue #97): Layout wraps every in-app page, so this is
+          the one place the Privacy Policy and Terms stay reachable while
+          signed in, for every role, on desktop and on mobile. */}
+      <footer className="border-t border-border">
+        <div
+          className={`${wide ? 'max-w-[1440px]' : 'max-w-7xl'} mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-text-muted`}
+        >
+          <span>© {new Date().getFullYear()} vMTB</span>
+          <span aria-hidden="true">·</span>
+          <Link to="/privacy" className="font-medium text-link transition hover:underline">
+            Privacy Policy
+          </Link>
+          <span aria-hidden="true">·</span>
+          <Link to="/terms" className="font-medium text-link transition hover:underline">
+            Terms of Use
+          </Link>
+        </div>
+      </footer>
 
       {/* Profile Modal */}
       <Modal
