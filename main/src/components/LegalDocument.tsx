@@ -96,8 +96,10 @@ export function LegalDocument({ doc }: LegalDocumentProps) {
   const other = doc === 'privacy' ? LINKS.terms : LINKS.privacy;
 
   return (
-    <div className="min-h-screen bg-bg">
-      <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:py-12">
+    <div className="min-h-screen bg-bg flex flex-col">
+      {/* grow + flex-col so the cross-links pin to the bottom of the screen
+          on a tall viewport instead of floating up under the article. */}
+      <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:py-12 grow flex flex-col">
         {/* Minimal header: enough to get back into the app without needing auth. */}
         <div className="flex items-center justify-between gap-4 mb-6">
           <Link
@@ -135,7 +137,7 @@ export function LegalDocument({ doc }: LegalDocumentProps) {
 
         {/* Same links as the in-app footer, so a logged-out reader can always
             reach the other document from here. */}
-        <div className="mt-6 flex items-center justify-center gap-4 text-sm text-text-muted">
+        <div className="mt-auto pt-6 flex items-center justify-center gap-4 text-sm text-text-muted">
           <Link to={LINKS.privacy.to} className="font-medium text-link transition">
             {LINKS.privacy.label}
           </Link>

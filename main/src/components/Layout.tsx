@@ -288,7 +288,12 @@ export function Layout({ children, wide = false }: LayoutProps) {
   })();
 
   return (
-    <div className="min-h-screen bg-bg">
+    // Column flex shell: `main` grows, so on a short page the footer is
+    // pushed to the bottom of the viewport instead of floating up with a
+    // gap of background underneath it. `w-full` keeps main's width behaviour
+    // identical to plain block layout (mx-auto + max-w only centred correctly
+    // before because the item filled the line).
+    <div className="min-h-screen bg-bg flex flex-col">
       {/* Mobile Navigation - Only visible on mobile screens */}
       {isMobile && (
         <MobileNav
@@ -470,7 +475,7 @@ export function Layout({ children, wide = false }: LayoutProps) {
         </div>
       </nav>
 
-      <main className={`${wide ? 'max-w-[1440px]' : 'max-w-7xl'} mx-auto px-4 sm:px-6 lg:px-8 py-6 ${isMobile ? 'mobile-main-content' : ''}`}>
+      <main className={`${wide ? 'max-w-[1440px]' : 'max-w-7xl'} w-full grow mx-auto px-4 sm:px-6 lg:px-8 py-6 ${isMobile ? 'mobile-main-content' : ''}`}>
         {children}
       </main>
 
