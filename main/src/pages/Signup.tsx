@@ -76,6 +76,25 @@ interface GoogleState {
   googleAuthenticated: boolean;
 }
 
+// Issue #97: the consent line sits above every button that creates the
+// account (Google, phone form, OTP confirm). The two documents are public
+// routes outside RoleRoute, so these links work with no session at all.
+function ConsentLine() {
+  const linkClass = 'font-medium text-link underline underline-offset-2 transition';
+  return (
+    <p className="text-xs leading-5 text-text-muted text-center mb-4">
+      By signing up you agree to the{' '}
+      <Link to="/terms" className={linkClass}>
+        Terms
+      </Link>{' '}
+      and{' '}
+      <Link to="/privacy" className={linkClass}>
+        Privacy Policy
+      </Link>
+    </p>
+  );
+}
+
 export function Signup() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -413,6 +432,8 @@ export function Signup() {
                   </div>
                 )}
 
+                <ConsentLine />
+
                 <button
                   type="button"
                   onClick={handleGoogleAuth}
@@ -656,6 +677,8 @@ export function Signup() {
                   </div>
                 )}
 
+                <ConsentLine />
+
                 <button
                   type="submit"
                   disabled={loading}
@@ -709,6 +732,8 @@ export function Signup() {
                     {otpFlow.error.message}
                   </div>
                 )}
+
+                <ConsentLine />
 
                 <button
                   type="submit"
