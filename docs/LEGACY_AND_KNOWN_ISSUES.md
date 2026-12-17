@@ -88,7 +88,10 @@ an oversight (issue #73, section 6).
 - **`opinion_answers` table** — defined in the schema, but no app code
   found that reads or writes it. `case_opinions` (with its own `parent_id`
   self-reference) appears to be the table actually used for question
-  answers and replies. See `docs/DATABASE_SCHEMA.md`.
+  answers and replies. See `docs/DATABASE_SCHEMA.md`. At least it is no
+  longer world-readable: issue #91's
+  `20261210_issue91_case_tables_rls.sql` puts owner-only RLS on it — no
+  member policy, precisely because there is no member UI to serve.
 - **`case_documents.mime_type`** — `CasesContext.tsx` reads a `mime_type`
   column off `case_documents` that does not exist in the migration schema
   (only `type` does) — this read is always `undefined`. Likely a latent,
@@ -138,8 +141,19 @@ an oversight (issue #73, section 6).
   `case_questions`/`mtbs`/`mtb_cases` were deliberately enabled 2026-09-27
   for the new account-roles restrictions — see `docs/DATABASE_SCHEMA.md`,
   other tables not re-checked) — access control on everything else is still
-  enforced almost entirely in application code, not the database. Full
-  per-table breakdown: `docs/DATABASE_SCHEMA.md`.
+  enforced almost entirely in application code, not the database.
+  **Closing in two steps, both written and neither applied yet:** issue #91
+  (`20261210_issue91_case_tables_rls.sql`) enables RLS with owner /
+  MTB-member policies on the seven case tables — `cases`, `case_documents`,
+  `case_additional_documents`, `case_follow_ups`, `case_treatment_plans`,
+  `case_treatment_followups`, `opinion_answers` — and issue #90's step 3
+  (`20261015_redaction_tables_rls_grants.sql`, folding in the deferred
+  lock-down) does the three `case_document_*` tables and
+  `case_pipeline_runs`. #91 must not be applied before #90 has moved the
+  three pipeline Lambdas to the service-role key. What stays open after
+  both: `mtb_members`, `meeting_sessions`, `meeting_participants`,
+  `whatsapp_otps`, and the blanket `anon` grants. Full per-table breakdown:
+  `docs/DATABASE_SCHEMA.md`.
 - **RESOLVED 2026-09-27 — `verify_whatsapp_otp`'s deployed version was stale
   relative to the repo.** The live copy (v19, last updated 2026-09-18) never
   read the `role`/`linked_clinician_id` signup fields, so every Site Data
@@ -223,7 +237,8 @@ an oversight (issue #73, section 6).
   Since that Lambda is confirmed dead, deleting it outright would remove
   the exposed secret with it — flagged for a human decision in
   `docs/CLOUD_INVENTORY.md`, not done here.
-- **`cases` is in the Realtime publication while its RLS is off**
+- **PENDING FIX (issue #91, written 2026-12-10, not yet applied) —
+  `cases` is in the Realtime publication while its RLS is off**
   (`20260929_realtime_cases_and_opinions.sql`, applied 2026-09-29). Any
   authenticated client can open a `postgres_changes` subscription on `cases`
   with no filter — or with another user's `owner_id` — and stream every case
@@ -235,7 +250,14 @@ an oversight (issue #73, section 6).
   tracked here as part of that standing `cases` RLS finding, not as a
   separate one. Note that enabling RLS on `cases` would *not* by itself fix
   the `patient_name` half: RLS filters rows, not columns, and Realtime
-  always ships the raw base-table row — see "Realtime publication" in
+  always ships the raw base-table row — which is why
+  `20261210_issue91_case_tables_rls.sql` gives `cases` **no member SELECT
+  policy at all**: a member's subscription then evaluates to zero
+  INSERT/UPDATE rows, so the raw payload never reaches them (a DELETE
+  bypasses the RLS check, but on an RLS-enabled table its payload is
+  primary-key columns only). The owner's filtered subscription keeps working
+  and becomes genuinely server-enforced. Closed for real once that
+  migration is applied. See "Realtime publication" in
   `docs/DATABASE_SCHEMA.md`.
 
 ## Known gap: no live case-detail updates for MTB members
@@ -249,15 +271,18 @@ interval (which runs only while some listed case is unverified).
 This is deliberate, not an oversight. The obvious fix — subscribing members
 to `cases` filtered by id — cannot be made safe: Realtime replays the raw
 base-table row, so it bypasses `cases_viewer_safe` and delivers
-`patient_name` to that member's browser, and RLS cannot mask a column. The
-designed fix is **Broadcast-from-database**: a trigger on `cases` calling
-`realtime.send()` with an authored, minimal payload (case id, generation,
-status — never PII) to a per-case topic, with an RLS policy on
-`realtime.messages` controlling who may join it. Both `realtime.send` and
-`realtime.broadcast_changes` exist on the live project (verified
+`patient_name` to that member's browser, and RLS cannot mask a column. And
+after issue #91's `20261210_issue91_case_tables_rls.sql` it is not merely
+unsafe but a **no-op**: that migration gives `cases` no member SELECT
+policy, so Realtime's per-subscriber RLS check delivers a member zero rows
+either way. The designed fix is **Broadcast-from-database**: a trigger on
+`cases` calling `realtime.send()` with an authored, minimal payload (case
+id, generation, status — never PII) to a per-case topic, with an RLS policy
+on `realtime.messages` controlling who may join it. Both `realtime.send`
+and `realtime.broadcast_changes` exist on the live project (verified
 2026-09-29); `realtime.messages` has RLS enabled and **zero policies**, so
-private topics are currently join-denied for everyone and that policy is the
-first thing that work needs.
+private topics are currently join-denied for everyone and that policy is
+the first thing that work needs.
 
 Deferred deliberately so the board-membership live-update work could land
 and be verified first. Until it's built, the focus/interval refresh above is

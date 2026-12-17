@@ -368,8 +368,12 @@ mode. The Case field is system-generated and stays read-only even then.
   `cases_viewer_safe` (`docs/DATABASE_SCHEMA.md`), a Postgres view that nulls
   `patient_name` server-side unless the caller owns the case; every
   non-owner-reachable read (`CasesContext.getCaseById`/`fetchCaseRow`,
-  `MTBDetail`'s shared-case list) goes through it instead of the raw `cases`
-  table.
+  `MTBDetail`'s shared-case list, `Reports.tsx`'s member snapshot read)
+  goes through it instead of the raw `cases` table. Issue #91's
+  `20261210_issue91_case_tables_rls.sql` makes that the only route there is:
+  `cases` gets owner-only SELECT policies and **no member policy at all**, so
+  once applied a non-owner's raw read of the table returns zero rows — the
+  view, not the table, is what a member's browser is allowed to see.
 - Polls every 10s while `summaryStatus === 'processing'` to auto-refresh
   once the AI pipeline finishes.
 - **MTB-scoped opinions** — when the case owner views the case, it discovers

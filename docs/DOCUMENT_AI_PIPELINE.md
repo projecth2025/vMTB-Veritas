@@ -538,4 +538,13 @@ Every app code path and every race between runs is covered by the backend.
 The limit is RLS: `case_pipeline_runs` and the document tables have RLS off,
 and the `pipeline_*` RPCs are granted to `anon` (the Lambdas use the anon
 key), so a hand-crafted client could still write directly. See
-`docs/LEGACY_AND_KNOWN_ISSUES.md`.
+`docs/LEGACY_AND_KNOWN_ISSUES.md`. Both halves are being closed, in order:
+issue #91's `20261210_issue91_case_tables_rls.sql` turns RLS on for `cases`,
+`case_documents` and `case_additional_documents` (with owner/MTB-member
+policies) **and issue #90 moves the three pipeline Lambdas to the
+service-role key first** — applying #91 earlier would fail every pipeline
+run, because those Lambdas read and write these tables directly with the
+anon key. #90 then takes the `pipeline_*` grants away from `anon` and
+enables RLS on `case_pipeline_runs` and the three `case_document_*` tables
+itself. Until both are applied, the exposure in the paragraph above still
+stands.
