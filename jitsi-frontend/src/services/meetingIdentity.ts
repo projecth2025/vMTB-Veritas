@@ -24,13 +24,15 @@ import { debugLog } from '../utils/sanitization'
  * box (or, for bind, an unverified speaker label), never a broken meeting.
  */
 
-const FUNCTION_NAME = 'meeting_participant_identity'
+/** The one Edge Function every call in this file (and meetingAnalytics) makes. */
+export const FUNCTION_NAME = 'meeting_participant_identity'
 
 /**
- * Cap the identity round trip. redeem is on the critical path to the prejoin
- * screen, so it must not be able to hang the page open.
+ * Cap the round trip. redeem is on the critical path to the prejoin
+ * screen, so it must not be able to hang the page open; the session calls
+ * share it so a slow endpoint can never wedge a heartbeat either.
  */
-const REQUEST_TIMEOUT_MS = 5000
+export const REQUEST_TIMEOUT_MS = 5000
 
 export interface VerifiedIdentity {
   displayName: string | null

@@ -326,6 +326,9 @@ export default function MeetingPage() {
         roomName: meetingParams.roomName,
         mtbId: meetingParams.mtbId,
         mtbName: meetingParams.mtbName || undefined,
+        // Every analytics call is gated on the join ticket (issue #92);
+        // without it initialize disables itself rather than guessing.
+        ticket: ticketRef.current,
       }).then((success) => {
         debugLog('[INIT] Analytics initialized:', success)
       })

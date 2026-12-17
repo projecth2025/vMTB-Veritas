@@ -186,22 +186,28 @@ Defined once, in `main/supabase/migrations/20261128_issue67_meeting_session_live
   `effective_status` = `live` / `stale` / `ended`, from one 3-minute
   cut-off (6 missed heartbeats at a 30 s interval). Every reader that can
   reach PostgREST reads it: `useActiveMeeting`, `MeetingDetail`,
-  `useMeetingHistory`, and jitsi-frontend's join-or-create. The two money
+  `useMeetingHistory`, and — since issue #92 — the `session_sync` action of
+  the `meeting_participant_identity` Edge Function, which is what
+  jitsi-frontend's join-or-create calls (the widget no longer queries the
+  view itself; with RLS on `meeting_sessions` it could not). The two money
   paths — transcript-worker's `hasActiveSession` and the backend's
   `has_active_meeting` — keep their own visible predicate (a browser
   heartbeat is a hint, not proof, wherever it drives a billable VM) but with
   the *same* constant: `VM_ACTIVE_GRACE_MINUTES` / `VM_HEARTBEAT_GRACE_MINUTES`,
   both 3, both documented as pointing here.
 
-- **The session is only ever ended by the server.** On leave a browser
-  closes its own `meeting_participants` row (`left_at`) and stops its
-  heartbeats — nothing else. It cannot prove the room is empty (participant
+- **The session is only ever ended by the server.** On leave the browser
+  asks the `meeting_participant_identity` Edge Function to close its own
+  `meeting_participants` row (`participant_leave` action) and stops its
+  heartbeats — nothing else, and it still cannot write the row directly
+  since issue #92 turned RLS on. It cannot prove the room is empty (participant
   rows only exist for people who bound a ticket), so letting it end the
   session is exactly what made one person's leave kill the meeting for
   everyone. `_expire_stale_meeting_sessions()` closes it once the heartbeats
   stop, within the same 3-minute grace the VM guards already wait out.
   `meeting_participants.last_heartbeat` (new column, refreshed every 30 s by
-  the browser that owns the row) is what lets the reaper tell a live tab
+  the same Edge Function's `session_heartbeat` action on behalf of the
+  browser that owns the row) is what lets the reaper tell a live tab
   from a dead one.
 
 - **`public._expire_stale_meeting_sessions()`** — the server-side reaper. It

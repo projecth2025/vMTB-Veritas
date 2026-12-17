@@ -131,8 +131,10 @@ assert (code, body["status"], stop.call_count) == (200, "stopped", 1), body
 assert 20 * 60 - 5 <= body["poll_idle_seconds"] <= 20 * 60, body
 cases.append("abandoned waiting room stopped")
 
-# 11. Forged heartbeat (anyone with the anon key can mark a live meeting
-#     ended while meeting_sessions RLS is off) but the VM is moving media -> skip.
+# 11. A meeting-session heartbeat that does not match reality (until issue #92
+#     anyone with the anon key could forge one while meeting_sessions RLS was
+#     off; since then the heartbeat is written server-side through the
+#     ticket-gated Edge Function) but the VM is moving media -> skip.
 stop = setup(started_minutes_ago=60, poll_minutes_ago=20, traffic=6_000_000)
 code, body = reap()
 assert (code, body["status"], stop.call_count) == (200, "skipped", 0), body

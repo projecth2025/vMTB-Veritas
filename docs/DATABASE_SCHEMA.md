@@ -37,12 +37,12 @@ confusion.
 | `case_treatment_plans` | Structured MTB treatment-plan record, one per case | `vmtb_discussion_date`, `participants[]`, consensus/evidence fields (`amp_level_of_evidence`, `escat_level`, …), implementation tracking (`is_treatment_implemented`, dates, `non_implementation_reason` — CHECK enforces the reason is set iff not implemented); `UNIQUE(case_id)` |
 | `case_treatment_followups` | Longitudinal follow-up entries against a treatment plan | `treatment_plan_id` → `case_treatment_plans`, `followup_date`, `disease_progression_date`, `current_patient_status` (CHECK: `Alive`/`Deceased`), `discontinuation_or_ltfu_reason` |
 | `mtbs` | MTB boards | `name` (**globally unique**), `owner_id`, `join_code` (unique), `notification_enabled` (default `true` — gates the WhatsApp "meeting started" notification) |
-| `mtb_members` | Membership join table | `UNIQUE(mtb_id, user_id)` |
+| `mtb_members` | Membership join table | `UNIQUE(mtb_id, user_id)`; written only by the MTB owner or by the `join_mtb_by_code()` / `leave_mtb()` RPCs (issue #92) |
 | `mtb_cases` | Case-sharing join table | `UNIQUE(mtb_id, case_id)` |
 | `mtb_meeting_stats` | **View**, not a table — aggregates `meeting_sessions` per MTB | total/completed meetings, avg/total duration, avg/peak participants |
 | `meeting_session_status` | **View**, not a table — the single definition of "is this meeting live?" (issue #67, `20261128_issue67_meeting_session_liveness.sql`) | `meeting_sessions.*` + `effective_status` (`live`/`stale`/`ended`) from one 3-minute heartbeat cut-off; every reader uses it instead of re-deriving liveness — see `docs/MEETING_TRANSCRIPTION_PIPELINE.md` |
-| `meeting_sessions` | One row per Jitsi meeting (written by `jitsi-frontend`'s `meetingAnalytics.ts`) | `mtb_id`, `room_name`, `started_at`/`ended_at`, `total_duration_seconds`, `max_participants`, `status` (CHECK: `active`/`ended`), `last_heartbeat`; **stale** (all tabs gone) is not a stored state — it is `status='active'` with an older-than-3-min heartbeat, computed by the `meeting_session_status` view and closed by `_expire_stale_meeting_sessions()` |
-| `meeting_participants` | Per-participant attendance within a session | `meeting_session_id` → `meeting_sessions`, `participant_id`, `display_name`, `joined_at`/`left_at`, `last_heartbeat` (30 s heartbeat from the browser that owns the row — issue #67), `duration_seconds`, `left_reason` |
+| `meeting_sessions` | One row per Jitsi meeting (written server-side by the `meeting_participant_identity` Edge Function since issue #92; the widget asks it for a live row via `session_sync`) | `mtb_id`, `room_name`, `started_at`/`ended_at`, `total_duration_seconds`, `max_participants`, `status` (CHECK: `active`/`ended`), `last_heartbeat`; **stale** (all tabs gone) is not a stored state — it is `status='active'` with an older-than-3-min heartbeat, computed by the `meeting_session_status` view and closed by `_expire_stale_meeting_sessions()` |
+| `meeting_participants` | Per-participant attendance within a session | `meeting_session_id` → `meeting_sessions`, `participant_id`, `display_name`, `joined_at`/`left_at`, `last_heartbeat` (30 s heartbeat, refreshed server-side by the Edge Function's `session_heartbeat` action since issue #92 — issue #67), `duration_seconds`, `left_reason` |
 | `meeting_transcripts` | One row per transcribed meeting — see `docs/MEETING_TRANSCRIPTION_PIPELINE.md` | keyed by `meeting_id` (**the opaque JVB/Jicofo session id — NOT `meeting_sessions.id` and NOT `mtb_id`**), `mtb_id` nullable FK (written NULL by the proxy; lazily auto-linked by the `get_mtb_transcripts` RPC — not yet applied live, see RPCs below), `status` (`PENDING`→`PROCESSING`→`COMPLETED`/`FAILED`), `claimed_at`/`attempts` (claim lease + attempt cap — `20261125_meeting_transcript_lease.sql`), `transcript_object_key` (GCS path), `mom` (JSONB minutes-of-meeting) |
 | `meeting_transcript_segments` | Individual FINAL transcript segments | `meeting_id` → `meeting_transcripts`, `participant_id`, `start_time`/`end_time`, `text`, `provider`; in the `supabase_realtime` publication for a future live-transcript UI |
 | `profiles` | User profile, PK = `auth.users.id` | `full_name`, `profession`, `hospital`, `whatsapp_number`, `whatsapp_opt_in`, `whatsapp_verified` (server-set only, by the `verify_whatsapp_otp` Edge Function — also what `AuthContext` now reads to decide whether a signed-in session's registration is actually complete, see "Google OAuth" in `docs/AUTH_AND_NOTIFICATIONS.md`), `role` (text, `NOT NULL DEFAULT 'clinician'`, CHECK `clinician`/`site_data_coordinator`/`mtb_expert` — `20260927_profiles_access_role.sql`), `linked_clinician_id` (uuid → `profiles.id`, CHECK required iff `role = 'site_data_coordinator'`, and CHECK `<> id`; a `BEFORE UPDATE` trigger, `trg_profiles_role_immutable` / `enforce_profile_role_immutable()`, locks both `role` and `linked_clinician_id` forever once `whatsapp_verified` is true — see "Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md` and "WhatsApp OTP" in `docs/AUTH_AND_NOTIFICATIONS.md`), `avatar_key`, `theme_preference` (nullable text, CHECK `light`/`dark`/`system`; **NULL = never chosen → the app shows light**; column applied live as migration `20260918105458`; see "Theme" in `docs/AUTH_AND_NOTIFICATIONS.md`), `onboarding_seen` (jsonb, default `{}` — walkthrough parts finished or closed, `{"<part>": "<timestamp>"}`), `onboarding_ended_at` (timestamptz, nullable — walkthrough over: stopped, all parts seen, or the account predates it; `20260918_profiles_onboarding.sql` backfilled every existing row). TEMPORARY (testing, `20260919_onboarding_test_restart.sql`): `onboarding_test_restart` (bool, default false — restart the walkthrough on every new login) and `onboarding_test_reset_for` (timestamptz — the sign-in it last restarted for). See "Onboarding walkthrough" in `docs/CASE_AND_MTB_WORKFLOW.md`. |
@@ -63,11 +63,13 @@ anon, authenticated, service_role` (present on every table in the baseline
 migration) applies unfiltered instead. Access control is still enforced
 almost entirely in **application code**
 (`CasesContext`/`AuthContext` ownership checks like `.eq('owner_id',
-user.id)`) for most tables — `case_opinions`, `case_questions`, `mtbs`, and
-`mtb_cases` are the exception (below): RLS was enabled on these four
-2026-09-27, specifically to enforce the new account-roles restrictions
-server-side (see "Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md`), not as
-a general lock-down.
+user.id)`) for most tables — `case_opinions`, `case_questions`, `mtbs`,
+`mtb_cases`, `meeting_sessions`, `meeting_participants` and `mtb_members`
+are the exceptions (below): RLS was enabled on the first four 2026-09-27,
+specifically to enforce the new account-roles restrictions server-side (see
+"Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md`), and on the three
+meeting/membership tables 2026-12-10 (issue #92), not as a general
+lock-down.
 
 One column-level exception exists on `cases` (issue #68): `UPDATE` on the
 table was revoked from `anon`/`authenticated` and re-granted only on the
@@ -77,8 +79,7 @@ so a client can no longer write `summary_status`/`report_status` directly —
 those, plus the lifecycle transition rules, are RPC and trigger territory
 (`enforce_case_state_transition`).
 
-**RLS enabled (`profiles`, `case_opinions`, `case_questions`, `mtbs`,
-`mtb_cases`, + the 3 below):**
+**RLS enabled — 8 tables:**
 - `case_opinions`, `case_questions` — enabled live 2026-09-27
   (`20260927_case_opinions_questions_rls.sql`). Existing dormant
   `USING (true)` SELECT / owner-or-author-scoped INSERT policies became
@@ -97,6 +98,26 @@ those, plus the lifecycle transition rules, are RPC and trigger territory
   via a direct API call. MTB Expert's meeting-start restriction has **no**
   equivalent server-side enforcement — it's client-side-only (disabled
   button); see the security finding in `docs/LEGACY_AND_KNOWN_ISSUES.md`.
+- `meeting_sessions`, `meeting_participants`, `mtb_members` — enabled
+  2026-12-10 (`20261210_issue92_meeting_tables_rls.sql`, issue #92), with
+  policies written for how they are actually used rather than the dormant
+  baseline ones: MTB **owner and** members read their board's sessions and
+  participants (the baseline SELECT policies were members-only, which locks
+  owners out — they are never in `mtb_members`); members read their own
+  board's membership plus their peers' rows (owner-inclusive for the same
+  reason, since `refetchMTBs` counts members on owned boards too); and
+  membership is written only by the MTB owner or by the `join_mtb_by_code()`
+  / `leave_mtb()` RPCs — the self-INSERT and self-DELETE clauses are gone.
+  The permissive `Service can insert/update …` policies were **dropped**,
+  not kept: `jitsi-frontend` used to write both meeting tables directly as
+  `anon`, and that access moved behind the ticket-gated
+  `meeting_participant_identity` Edge Function (`session_sync`,
+  `session_heartbeat`, `participant_leave`), which uses the service-role key.
+  Deployment order matters — the RLS migration goes on last, after the Edge
+  Function and both frontends; the migration header has the full sequence.
+  Membership tests in the policies go through `is_mtb_member()`
+  (`SECURITY DEFINER`) so a policy on `mtb_members` doesn't recurse into
+  itself.
 - `profiles` — **RLS is enabled live** (checked against the live project on
   2026-09-21; the older revision of this doc said it was not). Policies:
   select-all (`Users can view all profiles`, also `profiles_select_own`),
@@ -120,7 +141,12 @@ Realtime evaluates each subscriber's SELECT policies only where RLS is on:
   `case_additional_documents`, `opinion_answers`, `mtb_members`,
   `meeting_sessions`.
 
-That confirms the two lists below rather than changing them. `forcerowsecurity`
+That was the 2026-09-29 snapshot; `mtb_members` and `meeting_sessions` are
+in the RLS-on list since 2026-12-10 (issue #92, see below), and
+`meeting_participants` — not covered by that check — went on with them.
+
+The check confirms the two lists below rather than changing them.
+`forcerowsecurity`
 is off everywhere, so the table owner and the service role still bypass RLS on
 the enabled tables. Not covered by this check: `feedback`,
 `meeting_transcripts`, `meeting_transcript_segments`, `meeting_participants`,
@@ -139,13 +165,15 @@ RLS-off, like the rest of the pipeline tables.
   (service role bypasses RLS).
 
 **RLS NOT enabled — wide open at the table level:**
-- `cases`, `case_documents`, `mtb_members`, `meeting_sessions`,
-  `meeting_participants` — all have `CREATE POLICY` statements defined
-  (mostly `USING (true)` "view all" plus scoped inserts) but RLS is never
-  switched on for the table, so none of those policies actually run. Any
-  authenticated (or, per the blanket grant, even `anon`) client can
-  read/write these tables directly, relying purely on the app not doing
-  anything malicious client-side.
+- `cases`, `case_documents` — both have `CREATE POLICY` statements defined
+  but RLS is never switched on for the table, so none of those policies
+  actually run. Any authenticated (or, per the blanket grant, even `anon`)
+  client can read/write these tables directly, relying purely on the app
+  not doing anything malicious client-side.
+- `mtb_members`, `meeting_sessions`, `meeting_participants` — **no longer in
+  this group**: RLS enabled 2026-12-10 (issue #92, see above). They had the
+  same dormant-policies shape as `cases` until then, and were the reason a
+  browser could read and write every board's meeting rows with the anon key.
 - `case_opinions`, `case_questions`, `mtbs`, `mtb_cases` — **no longer in
   this group**: RLS enabled live 2026-09-27 (see above).
   **`cases`'s one confirmed sensitive column, `patient_name`, has a narrow
@@ -173,12 +201,15 @@ RLS-off, like the rest of the pipeline tables.
   and `main/supabase/migrations_deferred/` for the ready-to-run migration
   that locks this back down.
 
-**To enable enforcement** for the 10 tables that already have policies
-defined (dead code, ready to activate): `ALTER TABLE <table> ENABLE ROW
-LEVEL SECURITY;`. Note most existing policies use `USING (true)` for reads
-("view all"), so enabling RLS alone would formally turn it on without
+**To enable enforcement** for the remaining tables that already have
+policies defined (dead code, ready to activate): `ALTER TABLE <table> ENABLE
+ROW LEVEL SECURITY;`. Note most existing policies use `USING (true)` for
+reads ("view all"), so enabling RLS alone would formally turn it on without
 actually restricting access — the policies themselves would need tightening
-first for `cases`/`profiles`/etc. to be meaningfully protected. See
+first to be meaningfully protected. Issue #92 is the worked example: it
+wrote the policies for `meeting_sessions`/`meeting_participants`/
+`mtb_members` *before* flipping the switch, because the dormant ones were
+either members-only (locking owners out) or `USING (true)`. See
 `docs/LEGACY_AND_KNOWN_ISSUES.md` for the standing security-finding list this
 belongs to.
 
@@ -297,12 +328,14 @@ caller's own id for everyone else. Exists because the RLS policies added
 earlier the same day encoded "the actor is the owner" (`auth.uid() =
 owner_id`), which rejects every SDC write to `mtbs` and hides the clinician's
 `mtb_cases` rows from them. Used by the `mtbs` INSERT/UPDATE policies, the
-`mtb_cases` owner SELECT policy, and the two case-owner DELETE policies;
-deliberately **not** used by the `mtb_members`-based policies or the
-`RESTRICTIVE` role-blocking policies, which are correctly actor-scoped.
-**Applied live 2026-09-28** and verified via `pg_policies` (the `mtbs`
-INSERT/UPDATE, `mtb_cases` owner SELECT, and both case-owner DELETE policies
-reference it; nothing else does).
+`mtb_cases` owner SELECT policy, the two case-owner DELETE policies, and —
+since issue #92 — by the owner clauses of the `mtb_members`,
+`meeting_sessions` and `meeting_participants` policies; deliberately **not**
+used by the membership clauses (those are personal, `auth.uid()`-scoped) or
+the `RESTRICTIVE` role-blocking policies, which are correctly actor-scoped.
+**Applied live 2026-09-28** and verified via `pg_policies` at the time (the
+`mtbs` INSERT/UPDATE, `mtb_cases` owner SELECT, and both case-owner DELETE
+policies reference it); issue #92's three tables add to that set.
 
 **Case edits and pipeline runs** — all `SECURITY DEFINER`, defined in
 `20260918_case_pipeline_runs.sql` (+ `20260918_*` follow-ups) and

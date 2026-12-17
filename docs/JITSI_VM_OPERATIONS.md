@@ -100,9 +100,14 @@ it. The guards live in `evaluate_stop_guards()` and are shared with
    definition of live/stale/ended — issue #67) → skip;
 5. **VM traffic** — the VM sent + received at least
    `VM_ACTIVE_TRAFFIC_BYTES` (default 1 MB) over the last `VM_IDLE_MINUTES`,
-   read from Cloud Monitoring → skip. Guard 4 alone is forgeable:
-   `meeting_sessions` has RLS off, so anyone with the public anon key could
-   mark a live meeting ended. Traffic can't be faked from a browser. October
+   read from Cloud Monitoring → skip. Guard 4 alone was forgeable:
+   `meeting_sessions` had RLS off until issue #92, so anyone with the public
+   anon key could keep a stale heartbeat fresh or mark a live meeting ended.
+   Since then the table is RLS-on with no client write path at all — the
+   widget's heartbeat goes through the ticket-gated
+   `meeting_participant_identity` Edge Function — so the traffic guard is
+   the backstop rather than the only unfakeable signal. Traffic can't be
+   faked from a browser either way. October
    2026 data per 10 min: idle ≤ 0.3 MB, a 2-person audio-only call ~6 MB;
    bots loading the Jitsi page (~5 MB) only push the stop to the next tick.
 
