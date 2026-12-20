@@ -79,16 +79,22 @@ interface GoogleState {
 // Issue #97: the consent line sits above every button that creates the
 // account (Google, phone form, OTP confirm). The two documents are public
 // routes outside RoleRoute, so these links work with no session at all.
+//
+// Both links open in a new tab (raised in PR review): following one used to
+// unmount the signup flow, so opening Terms after the OTP was sent lost the
+// entered details and the pending code. React Router lets the browser handle
+// target="_blank" itself, so the link is a normal full-page navigation in
+// the new tab.
 function ConsentLine() {
   const linkClass = 'font-medium text-link underline underline-offset-2 transition';
   return (
     <p className="text-xs leading-5 text-text-muted text-center mb-4">
       By signing up you agree to the{' '}
-      <Link to="/terms" className={linkClass}>
+      <Link to="/terms" target="_blank" rel="noopener noreferrer" className={linkClass}>
         Terms
       </Link>{' '}
       and{' '}
-      <Link to="/privacy" className={linkClass}>
+      <Link to="/privacy" target="_blank" rel="noopener noreferrer" className={linkClass}>
         Privacy Policy
       </Link>
     </p>
