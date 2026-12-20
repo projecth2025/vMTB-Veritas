@@ -110,11 +110,14 @@ those, plus the lifecycle transition rules, are RPC and trigger territory
   / `leave_mtb()` RPCs — the self-INSERT and self-DELETE clauses are gone.
   The permissive `Service can insert/update …` policies were **dropped**,
   not kept: `jitsi-frontend` used to write both meeting tables directly as
-  `anon`, and that access moved behind the ticket-gated
-  `meeting_participant_identity` Edge Function (`session_sync`,
-  `session_heartbeat`, `participant_leave`), which uses the service-role key.
-  Deployment order matters — the RLS migration goes on last, after the Edge
-  Function and both frontends; the migration header has the full sequence.
+  `anon`, and the Android app's `meetingAnalytics` wrote them directly too;
+  that access moved behind the ticket-gated `meeting_participant_identity`
+  Edge Function (`session_sync`, `session_heartbeat`, `participant_leave`),
+  which uses the service-role key. Android's `leaveMtb` also moved from a
+  direct `mtb_members` DELETE to `leave_mtb()`. Deployment order matters —
+  the RLS migration goes on last, after the Edge Function and all three
+  clients (`jitsi-frontend`, `main`, the Android release); the migration
+  header has the full sequence.
   Membership tests in the policies go through `is_mtb_member()`
   (`SECURITY DEFINER`) so a policy on `mtb_members` doesn't recurse into
   itself.

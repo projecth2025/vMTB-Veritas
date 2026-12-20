@@ -29,8 +29,8 @@
 -- created a fresh session every 30 seconds, firing notify_meeting each time.
 -- That access now goes through the meeting_participant_identity Edge
 -- Function (service role, ticket-gated) -- see that file's session_sync /
--- session_heartbeat / participant_leave actions and jitsi-frontend's
--- meetingAnalytics.ts. Once the widget is on that path, no anon or
+-- session_heartbeat / participant_leave actions and jitsi-frontend's /
+-- Android's meetingAnalytics.ts. Once both clients are on that path, no anon or
 -- authenticated client writes either meeting table, and the "Service can
 -- insert/update ..." policies are dropped rather than left as a hole.
 --
@@ -50,8 +50,10 @@
 --   2. deploy the meeting_participant_identity Edge Function
 --   3. deploy jitsi-frontend
 --   4. deploy main
---   5. apply this migration
--- Steps 1-4 are all safe while RLS is off; the new code paths work either
+--   5. deploy the Android app (release build with the issue #92 changes --
+--      leave_mtb() and the ticket-gated session actions)
+--   6. apply this migration
+-- Steps 1-5 are all safe while RLS is off; the new code paths work either
 -- way, so there is no window where any client write is denied.
 --
 -- Rollback: ../rollbacks/20261210_issue92_meeting_tables_rls_rollback.sql

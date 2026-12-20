@@ -53,7 +53,12 @@ DECLARE
 BEGIN
     -- ---------------------------------------------------------------------
     -- Fixture (as the table owner, so RLS does not apply to the seeding).
+    -- profiles.id references auth.users(id) (profiles_id_fkey), so the auth
+    -- accounts have to exist before their profile rows.
     -- ---------------------------------------------------------------------
+    INSERT INTO auth.users (id) VALUES
+        (owner), (member), (outsider), (sdc);
+
     INSERT INTO public.profiles (id, full_name) VALUES
         (owner,    'issue92-owner'),
         (member,   'issue92-member'),
@@ -225,40 +230,44 @@ BEGIN
     ASSERT err = 'denied', format('T5 outsider session INSERT: %s', err);
     err := '';
 
+    -- An UPDATE with no matching policy is not an error: Postgres filters
+    -- the rows out and reports 0 affected, so assert ROW_COUNT and that the
+    -- row is unchanged.
+    n := -1;
     SET LOCAL ROLE authenticated;
-    BEGIN
-        UPDATE public.meeting_sessions SET last_heartbeat = now() WHERE id = session;
-        err := 'accepted';
-    EXCEPTION WHEN insufficient_privilege THEN err := 'denied';
-    END;
+    UPDATE public.meeting_sessions SET last_heartbeat = '2000-01-01T00:00:00Z'
+     WHERE id = session;
+    GET DIAGNOSTICS n = ROW_COUNT;
     RESET ROLE;
-    ASSERT err = 'denied', format('T5 outsider session heartbeat: %s', err);
-    err := '';
+    ASSERT n = 0, format('T5 outsider session heartbeat updated %s rows, want 0', n);
+    ASSERT (SELECT last_heartbeat FROM public.meeting_sessions WHERE id = session) > '2000-01-02',
+        'T5 outsider session heartbeat must not change last_heartbeat';
 
     -- The heartbeat grant from 20261128 is still in place; RLS is what now
     -- stops it. This is the write jitsi-frontend used to make directly.
+    n := -1;
     SET LOCAL ROLE authenticated;
-    BEGIN
-        UPDATE public.meeting_participants SET last_heartbeat = now()
-         WHERE meeting_session_id = session;
-        err := 'accepted';
-    EXCEPTION WHEN insufficient_privilege THEN err := 'denied';
-    END;
+    UPDATE public.meeting_participants SET last_heartbeat = '2000-01-01T00:00:00Z'
+     WHERE meeting_session_id = session;
+    GET DIAGNOSTICS n = ROW_COUNT;
     RESET ROLE;
-    ASSERT err = 'denied', format('T5 outsider participant heartbeat: %s', err);
-    err := '';
+    ASSERT n = 0, format('T5 outsider participant heartbeat updated %s rows, want 0', n);
+    ASSERT NOT EXISTS (
+        SELECT 1 FROM public.meeting_participants
+        WHERE meeting_session_id = session AND last_heartbeat = '2000-01-01T00:00:00Z'
+    ), 'T5 outsider participant heartbeat must not change last_heartbeat';
 
+    n := -1;
     SET LOCAL ROLE authenticated;
-    BEGIN
-        UPDATE public.meeting_participants
-           SET left_at = now(), duration_seconds = 1, left_reason = 'normal'
-         WHERE meeting_session_id = session;
-        err := 'accepted';
-    EXCEPTION WHEN insufficient_privilege THEN err := 'denied';
-    END;
+    UPDATE public.meeting_participants
+       SET left_at = now(), duration_seconds = 1, left_reason = 'normal'
+     WHERE meeting_session_id = session;
+    GET DIAGNOSTICS n = ROW_COUNT;
     RESET ROLE;
-    ASSERT err = 'denied', format('T5 outsider participant leave: %s', err);
-    err := '';
+    ASSERT n = 0, format('T5 outsider participant leave updated %s rows, want 0', n);
+    ASSERT (SELECT count(*) FROM public.meeting_participants
+             WHERE meeting_session_id = session AND left_at IS NOT NULL) = 0,
+        'T5 outsider participant leave must not close any row';
 
     SET LOCAL ROLE authenticated;
     DELETE FROM public.mtb_members WHERE mtb_id = board AND user_id = member;
@@ -285,26 +294,27 @@ BEGIN
     ASSERT err = 'denied', format('T6 member adding somebody else: %s', err);
     err := '';
 
+    n := -1;
     SET LOCAL ROLE authenticated;
-    BEGIN
-        UPDATE public.meeting_sessions SET last_heartbeat = now() WHERE id = session;
-        err := 'accepted';
-    EXCEPTION WHEN insufficient_privilege THEN err := 'denied';
-    END;
+    UPDATE public.meeting_sessions SET last_heartbeat = '2000-01-01T00:00:00Z'
+     WHERE id = session;
+    GET DIAGNOSTICS n = ROW_COUNT;
     RESET ROLE;
-    ASSERT err = 'denied', format('T6 member session heartbeat: %s', err);
-    err := '';
+    ASSERT n = 0, format('T6 member session heartbeat updated %s rows, want 0', n);
+    ASSERT (SELECT last_heartbeat FROM public.meeting_sessions WHERE id = session) > '2000-01-02',
+        'T6 member session heartbeat must not change last_heartbeat';
 
+    n := -1;
     SET LOCAL ROLE authenticated;
-    BEGIN
-        UPDATE public.meeting_participants SET last_heartbeat = now()
-         WHERE meeting_session_id = session;
-        err := 'accepted';
-    EXCEPTION WHEN insufficient_privilege THEN err := 'denied';
-    END;
+    UPDATE public.meeting_participants SET last_heartbeat = '2000-01-01T00:00:00Z'
+     WHERE meeting_session_id = session;
+    GET DIAGNOSTICS n = ROW_COUNT;
     RESET ROLE;
-    ASSERT err = 'denied', format('T6 member participant heartbeat: %s', err);
-    err := '';
+    ASSERT n = 0, format('T6 member participant heartbeat updated %s rows, want 0', n);
+    ASSERT NOT EXISTS (
+        SELECT 1 FROM public.meeting_participants
+        WHERE meeting_session_id = session AND last_heartbeat = '2000-01-01T00:00:00Z'
+    ), 'T6 member participant heartbeat must not change last_heartbeat';
 
     SET LOCAL ROLE authenticated;
     BEGIN
@@ -506,6 +516,10 @@ BEGIN
         format('T11 member mint: token=%s, want 64 hex chars', left(coalesce(v_token, ''), 20));
 
     -- No relation to the other board -> refused, so the gate still closes.
+    -- (Use `member`, who has no row on `other_board`; `outsider` holds a
+    -- membership row on it from the fixture and legitimately may mint.)
+    PERFORM set_config('request.jwt.claims',
+                       json_build_object('sub', member, 'role', 'authenticated')::text, true);
     err := '';
     SET LOCAL ROLE authenticated;
     BEGIN

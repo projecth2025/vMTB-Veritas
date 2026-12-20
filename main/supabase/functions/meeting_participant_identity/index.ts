@@ -59,9 +59,12 @@
 // rejoin as a new row. The same lifetime covers the session actions above,
 // which is why they all take the ticket rather than a session id alone.
 //
-// Deploy note: called from the unauthenticated jitsi-frontend, which attaches
-// the anon key as its Authorization header (supabase-js does this
-// automatically). No end-user JWT is involved or required.
+// Deploy note: called from the unauthenticated jitsi-frontend (anon key as
+// its Authorization header, attached by supabase-js) and from the
+// authenticated Android app (user JWT). The function itself requires no
+// end-user JWT: the join ticket is the authority for every action, including
+// the session_heartbeat / participant_leave calls Android makes with the same
+// ticket.
 // ============================================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
