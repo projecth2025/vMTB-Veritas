@@ -26,8 +26,8 @@ const getUploadConfiguration = async (): Promise<{
   uploadPrefix: string;
   uploadFields: Record<string, string>;
 }> => {
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData.session?.access_token;
   if (!token) throw new Error('You must be logged in to do this.');
   const response = await fetch(`${API_BASE}/get-upload-urls`, {
     method: 'POST',
