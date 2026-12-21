@@ -430,8 +430,12 @@ with writes restricted to the service role — the model they were
 originally designed with. `20261015_redaction_tables_rls_grants.sql`
 (folded together with the former `migrations_deferred/` lock-down) is what
 turns that on, and it must not be applied before the three document Lambdas
-(Apply / Extract / OCR2ANO) run on `SUPABASE_SERVICE_ROLE_KEY`. See
-`docs/LEGACY_AND_KNOWN_ISSUES.md`.
+(Apply / Extract / OCR2ANO) run on `SUPABASE_SERVICE_ROLE_KEY`. Issue #91's
+`20261210_issue91_case_tables_rls.sql` then replaces the three
+`case_document_*` SELECT policies from `20260914` to use
+`public.can_view_case(case_id)`: their old inline `cases` subquery would see
+zero rows once `cases` has owner-only RLS, and their owner branch missed
+linked coordinators. See `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
 New routes/Lambdas: `POST /apply-redaction-changes`,
 `POST /trigger-apply-redaction-changes`, `GET /get-originals` — full detail
@@ -536,13 +540,19 @@ Verifying writes `cases.verified_generation` and `cases.verified_snapshot`
 ### Guarantees and their limit
 
 Every app code path and every race between runs is covered by the backend.
-The limit used to be RLS: `case_pipeline_runs` and the document tables
-had RLS off and the `pipeline_*` RPCs were granted to `anon` (the Lambdas
-used the anon key), so a hand-crafted client could still write directly.
-Issue #90 closes that: the Lambdas now read `SUPABASE_SERVICE_ROLE_KEY`,
-and once its two migrations are applied (`20261015_redaction_tables_rls_grants.sql`
-— RLS on for the document tables and `case_pipeline_runs`;
-`20261209_issue90_pipeline_rpcs_service_role.sql` — owner-read policy plus
-`pipeline_*` granted to `service_role` only) no client holding the anon
-key can reach any of it. Apply them only after the Lambdas are
-redeployed — see `docs/LEGACY_AND_KNOWN_ISSUES.md`.
+The limit used to be RLS: `case_pipeline_runs`, `cases` and the document
+tables had RLS off and the `pipeline_*` RPCs were granted to `anon` (the
+Lambdas used the anon key), so a hand-crafted client could still write
+directly. Issue #90 closes the pipeline half: the Lambdas now read
+`SUPABASE_SERVICE_ROLE_KEY`, and once its two migrations are applied
+(`20261015_redaction_tables_rls_grants.sql` — RLS on for the document
+tables and `case_pipeline_runs`; `20261209_issue90_pipeline_rpcs_service_role.sql`
+— owner-read policy plus `pipeline_*` granted to `service_role` only) no
+client holding the anon key can reach any of it. Issue #91's
+`20261210_issue91_case_tables_rls.sql` then turns RLS on for `cases`,
+`case_documents`, `case_additional_documents` and the case child tables
+(with owner/MTB-member policies; member SELECTs use the `SECURITY DEFINER`
+`public.can_view_case(case_id)` helper, and `cases_viewer_safe` is scoped by
+the same helper) — it must be applied *after* the three document Lambdas are
+redeployed on the service-role key (issue #90), or every pipeline run fails.
+See `docs/LEGACY_AND_KNOWN_ISSUES.md`.

@@ -26,7 +26,7 @@ confusion.
 | Table / view | Purpose | Key columns |
 |---|---|---|
 | `cases` | Core case record | `case_name`, `patient_name`/`patient_age`/`patient_sex`, `cancer_type`, `summary` (text), `ai_generated_summary` (text, default `''`), `treatment_plan` (text), `summary_status` (CHECK `processing`/`unverified`/`verified`/`failed`, DEFAULT `'processing'` since `20261201_issue68_case_state_machine.sql` — it used to default to `'verified'`; legal transitions between those four are enforced by the `trg_cases_state_transition` trigger, so e.g. `processing → verified` is rejected — see "Case lifecycle state machine" in `docs/CASE_AND_MTB_WORKFLOW.md`), `case_state` (**stored generated column**, `processing`/`failed`/`needs_verification`/`verified` — the one computed state every UI status badge reads; `archived_at` stays a separate flag), `report_status` (default `'not_ready'`, CHECK `not_ready`/`verified`/null), `request_id` (**unique** — the join key to the document-AI pipeline's S3 prefix, see `docs/DOCUMENT_AI_PIPELINE.md`), `owner_id` → `auth.users`, `first_verified_at` (timestamptz, nullable — set **once** on first verification and never cleared; this, not `summary_status`, is what gates tab locking in `ViewCase.tsx`, because `summary_status` cycles back to processing on every regeneration), `summary_regeneration_count` (int, default 0, CHECK `0..5` — the cap on the owner-facing "Regenerate Summary" action), `archived_at` (timestamptz, nullable — set by `archive_case()`, cleared on restore; archived cases have no `mtb_cases` rows, see RPCs below), `content_generation`/`summary_generation` (bigint — bumped by every committed edit / stamped by the run that wrote the summary), `verified_generation` + `verified_snapshot` (jsonb: summary, age, sex, cancer type, notes, verified_at — what MTB members see while newer changes are unverified); see "Edits and pipeline runs" in `docs/DOCUMENT_AI_PIPELINE.md`. `patient_age`/`patient_sex` are **written by the document-AI pipeline**, not by case creation, and are nullable — every read site must handle null. `patient_name` is user-entered only and is **never written by any Lambda**. Non-owner reads should go through `cases_viewer_safe` below, not this table directly (see "Row Level Security"). |
-| `cases_viewer_safe` | **View** (`20260922_cases_patient_name_read_guard.sql`, applied live) — every `cases` column unchanged except `patient_name`, which is `null` unless `owner_id = auth.uid()`, plus the computed `case_state` added by `20261201_issue68_case_state_machine.sql` | `with (security_invoker = false)`, `grant select ... to authenticated`. Closes the concrete patient-name leak (any non-owner route to a case — a bookmarked `/case/:id` with no `?from=mtb`, browser history, the MTB case list — previously returned `patient_name` unfiltered) without touching RLS/grants on the base table, which stays open (tracked separately below). Switched-over read sites: `CasesContext.getCaseById`/`fetchCaseRow`, `MTBDetail`'s shared-case list. Owner-scoped reads (`refetchCases`, `.eq('owner_id', ...)`) and all writes still go through `cases` directly — this view is read-only and is never written to. |
+| `cases_viewer_safe` | **View** (`20260922_cases_patient_name_read_guard.sql`, applied live; redefined by `20261210_issue91_case_tables_rls.sql` for issue #91) — every `cases` column unchanged except `patient_name`, which is `null` unless `owner_id = effective_owner_id()` (so a linked coordinator still sees it), plus the computed `case_state` added by `20261201_issue68_case_state_machine.sql` | `with (security_invoker = false)`, `WHERE public.can_view_case(c.id)`, `grant select ... to authenticated`. Closes the concrete patient-name leak (any non-owner route to a case — a bookmarked `/case/:id` with no `?from=mtb`, browser history, the MTB case list — previously returned `patient_name` unfiltered). Since `20261210_issue91_case_tables_rls.sql` (issue #91) it is also the **only** way an MTB member reads a case row at all, and its rows are scoped by `can_view_case`: that migration gives `cases` owner-only SELECT policies, so a raw read returns a member nothing, while this view — running as its owner, past RLS — returns only rows the caller may see. An unrelated signed-in user gets zero rows; the owner/coordinator, an MTB member of a board the case is shared into, and that board's owner get the row (with `patient_name` masked unless the caller is the effective owner). Switched-over read sites: `CasesContext.getCaseById`/`fetchCaseRow`, `MTBDetail`'s shared-case list, `Reports.tsx`'s member snapshot read. Owner-scoped reads (`refetchCases`, `.eq('owner_id', ...)`) and all writes still go through `cases` directly — this view is read-only and is never written to. |
 | `case_documents` | Metadata for uploaded clinical files — maintained by `commit_case_edits` (uploads insert, removals soft-delete) | `file_name`, `size`, `type`, `storage_path` (the S3 key under `uploads/{request_id}/data/`), `document_name` (set by a BEFORE INSERT trigger), `added_generation`, `deleted_generation`/`deleted_at`/`deleted_by`, `deleted_s3_key` (where the materializer moved the file), `anonymized_generation` (issue #72: case generation at which this document's `ANO_` PDF was last confirmed published; NULL = never anonymized or a `.txt` doc; written only by the `pipeline_*` RPCs/backfill, read by `VMTB-GET-REPORTS`). CHECK `case_documents_deleted_pair_check`: `(deleted_at IS NULL) = (deleted_generation IS NULL)`. A removed name can be re-added as a new row |
 | `case_pipeline_runs` | One row per document-edit/regenerate/retry pipeline run (`20260918_case_pipeline_runs.sql`) | `id` (= the client save's session id, idempotency key), `case_id`, `generation` (unique per case), `kind` (initial/edit/regenerate/retry), `status` (pending/running/completed/failed/superseded), `materialize_done`/`anonymize_done`/`summary_done`, `has_uploads`/`upload_files`, `error_code`/`error`, `created_by` |
 | `case_additional_documents` | The free-text "case explanation" typed at creation — content lives directly in Postgres, no S3 involved | `document_title`, `document_data`; `UNIQUE(case_id)` (`one_document_per_case`) |
@@ -60,8 +60,8 @@ still have RLS off**, despite most of them having `CREATE POLICY` statements
 defined. A policy with no `ENABLE ROW LEVEL SECURITY` on its table is inert
 — Postgres never evaluates it, and the table's blanket `GRANT ALL ... TO
 anon, authenticated, service_role` (present on every table in the baseline
-migration) applies unfiltered instead. Access control is still enforced
-almost entirely in **application code**
+migration) applies unfiltered instead. Access control is therefore still
+enforced almost entirely in **application code**
 (`CasesContext`/`AuthContext` ownership checks like `.eq('owner_id',
 user.id)`) for most tables — `case_opinions`, `case_questions`, `mtbs`,
 `mtb_cases`, `meeting_sessions`, `meeting_participants` and `mtb_members`
@@ -69,7 +69,14 @@ are the exceptions (below): RLS was enabled on the first four 2026-09-27,
 specifically to enforce the new account-roles restrictions server-side (see
 "Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md`), and on the three
 meeting/membership tables 2026-12-10 (issue #92), not as a general
-lock-down.
+lock-down. **Issue #91 adds the seven case tables** — `cases`,
+`case_documents`, `case_additional_documents`, `case_follow_ups`,
+`case_treatment_plans`, `case_treatment_followups`, `opinion_answers` — in
+`20261210_issue91_case_tables_rls.sql`, written but **not yet applied**: it
+waits on issue #90 moving the three pipeline Lambdas to the service-role
+key. The per-table policy detail is in the bullet list below; until that
+migration is applied, those seven still describe the live database, where
+they are wide open.
 
 One column-level exception exists on `cases` (issue #68): `UPDATE` on the
 table was revoked from `anon`/`authenticated` and re-granted only on the
@@ -79,7 +86,8 @@ so a client can no longer write `summary_status`/`report_status` directly —
 those, plus the lifecycle transition rules, are RPC and trigger territory
 (`enforce_case_state_transition`).
 
-**RLS enabled — 8 tables:**
+**RLS enabled — 8 tables live, plus the 7 case tables from issue #91 (not
+yet applied):**
 - `case_opinions`, `case_questions` — enabled live 2026-09-27
   (`20260927_case_opinions_questions_rls.sql`). Existing dormant
   `USING (true)` SELECT / owner-or-author-scoped INSERT policies became
@@ -87,6 +95,9 @@ those, plus the lifecycle transition rules, are RPC and trigger territory
   policies to match real app behavior (neither existed before); layered a
   `RESTRICTIVE` INSERT policy on each blocking `role = 'site_data_coordinator'`
   from posting opinions or adding questions, even via a direct API call.
+  **Issue #91 replaces the two dormant `USING (true)` SELECT policies with
+  `public.can_view_case(case_id)`** (pending application), so an unrelated
+  signed-in user sees zero opinions and questions.
 - `mtbs`, `mtb_cases` — enabled live 2026-09-27
   (`20260927_mtbs_mtb_cases_rls.sql`). Existing dormant SELECT/INSERT
   policies on `mtbs` became active; added an owner-scoped UPDATE policy
@@ -95,9 +106,14 @@ those, plus the lifecycle transition rules, are RPC and trigger territory
   entirely) plus INSERT/DELETE policies matching current wide-open app
   behavior; layered a `RESTRICTIVE` INSERT policy on each blocking
   `role = 'mtb_expert'` from creating an MTB or adding a case to one, even
-  via a direct API call. MTB Expert's meeting-start restriction has **no**
-  equivalent server-side enforcement — it's client-side-only (disabled
-  button); see the security finding in `docs/LEGACY_AND_KNOWN_ISSUES.md`.
+  via a direct API call. **Issue #91 tightens the `mtb_cases` INSERT/DELETE
+  policies** (pending application): INSERT requires the caller to own the
+  case via `effective_owner_id()` and be the board owner (also via
+  `effective_owner_id()`, so a linked SDC still works) or an `auth.uid()`-based
+  member; DELETE requires the case owner or board owner. MTB Expert's
+  meeting-start restriction has **no** equivalent server-side enforcement —
+  it's client-side-only (disabled button); see the security finding in
+  `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 - `meeting_sessions`, `meeting_participants`, `mtb_members` — enabled
   2026-12-10 (`20261210_issue92_meeting_tables_rls.sql`, issue #92), with
   policies written for how they are actually used rather than the dormant
@@ -131,6 +147,74 @@ those, plus the lifecycle transition rules, are RPC and trigger territory
   migration (`20260801155807_remote_schema.sql`) has just the four older
   `Users can …` policies, so the repo has drifted from the live database
   here.
+- `cases`, `case_documents`, `case_additional_documents`, `case_follow_ups`,
+  `case_treatment_plans`, `case_treatment_followups`, `opinion_answers` —
+  enabled by `20261210_issue91_case_tables_rls.sql` (issue #91). **In the
+  repo, not yet applied live**: apply only after issue #90 has moved
+  `VMTB-OCR2ANO-V2` / `VMTB-EXTRACT-SUMMARIZE-V2` /
+  `VMTB-APPLY-REDACTION-CHANGES-V2` to the service-role key, because those
+  Lambdas still read and write these tables directly with the anon key.
+  Shape of the policies:
+  - **Owner** (`owner_id = (SELECT effective_owner_id())` — never `auth.uid()`,
+    so a linked coordinator still acts for their clinician) gets SELECT, and
+    the writes the browser performs directly: UPDATE/DELETE on `cases`,
+    DELETE on `case_documents`, and full CRUD on `case_follow_ups`,
+    `case_treatment_plans`, `case_treatment_followups` and
+    `opinion_answers`. Anything only ever written through an RPC
+    (`commit_case_edits`, `create_case_with_initial_run`, `pipeline_*`, …)
+    gets **no** direct-write policy — those RPCs are all `SECURITY DEFINER`
+    and keep doing the writing themselves, which is what "RPC-only" means
+    here.
+  - **MTB members** get SELECT on `case_documents`,
+    `case_additional_documents`, `case_follow_ups`, `case_treatment_plans`
+    and `case_treatment_followups` — the rows the member UI actually reads
+    (the case detail load, the Reports tab including its snapshot mode, and
+    the Treatment & Follow-up tab) — through `public.can_view_case(case_id)`,
+    a `SECURITY DEFINER` (`SET search_path = public`) helper defined in the
+    same migration and granted EXECUTE to `authenticated` only (revoked from
+    PUBLIC/anon/service_role). It returns true for the case owner via
+    `effective_owner_id()`, an `mtb_members` row for a board the case is
+    shared into (membership stays on `auth.uid()`), or that board's owner
+    (`mtbs.owner_id = effective_owner_id()`) — the same three-way test
+    `get_case_run_state` uses, because board owners are never inserted into
+    `mtb_members`. The helper has to be `SECURITY DEFINER`: a policy's inline
+    `EXISTS (SELECT 1 FROM cases ...)` runs under the caller's RLS, and once
+    `cases` is owner-only that subquery sees zero rows for a member; running
+    as the table owner lets it resolve the case row.
+  - **`cases` gets no member SELECT policy at all**, and that is the
+    `patient_name` rule: a row-level SELECT returns every column, so
+    members read the case row through `cases_viewer_safe` (which masks it)
+    instead. See the view's row above.
+  - `opinion_answers` is owner-only — nothing in the app reads it (see
+    `docs/LEGACY_AND_KNOWN_ISSUES.md`), so there is no member UI to serve.
+  - **`mtb_cases` sharing is owner-checked** by this migration (its RLS is
+    from 20260927): INSERT requires the caller to own the case via
+    `effective_owner_id()` and be the board owner (also via
+    `effective_owner_id()`) or an `auth.uid()`-based member; DELETE allows the
+    case owner or board owner. This backs the web and Android add/remove calls
+    (`CasesContext.addCaseToMTB`/`addCaseToMTBs`/`removeCaseFromMTB` and
+    `mtbs.ts`).
+  - **`case_opinions` and `case_questions`** keep the RLS enabled by
+    20260927; this migration replaces their two dormant `USING (true)` SELECT
+    policies with `can_view_case(case_id)`.
+  - **The three `case_document_*` tables** get their RLS from issue #90
+    (`20261015_redaction_tables_rls_grants.sql`), which activates the SELECT
+    policies from `20260914_manual_redaction_editor.sql`. This migration
+    replaces those three SELECT policies to use `can_view_case` too: their
+    old inline `EXISTS (SELECT 1 FROM cases ...)` subquery had the same
+    member-zero-rows problem, and their owner branch compared `auth.uid()`
+    instead of `effective_owner_id()`, hiding rows from linked coordinators.
+  - **`cases_viewer_safe`** is redefined in this migration with
+    `WHERE public.can_view_case(c.id)` and an `effective_owner_id()` name
+    mask; see its row above.
+  - Table/view grants are untouched here (RLS and the #90/20261010 revokes
+    already gate them); the only grant this migration adds is EXECUTE on
+    `can_view_case` for `authenticated`.
+  - Scenario test: `main/supabase/tests/case_tables_rls_test.sql` (run per
+    its header; covers owner, linked coordinator, MTB member, board owner,
+    outsider and anon across all seven tables, the three `case_document_*`
+    tables, `cases_viewer_safe`, the `mtb_cases` add/remove paths and the
+    scoped opinions/questions reads).
 
 **Verified live 2026-09-29** (`pg_class.relrowsecurity`, direct query, not
 `get_advisors`), because the Realtime work depends on it — which tables are
@@ -144,9 +228,15 @@ Realtime evaluates each subscriber's SELECT policies only where RLS is on:
   `case_additional_documents`, `opinion_answers`, `mtb_members`,
   `meeting_sessions`.
 
-That was the 2026-09-29 snapshot; `mtb_members` and `meeting_sessions` are
-in the RLS-on list since 2026-12-10 (issue #92, see below), and
-`meeting_participants` — not covered by that check — went on with them.
+That 2026-09-29 reading is the historical baseline, not current truth: of
+those ten, seven are switched on by `20261210_issue91_case_tables_rls.sql`
+(issue #91 — `cases`, `case_documents`, `case_additional_documents`,
+`case_follow_ups`, `case_treatment_plans`, `case_treatment_followups`,
+`opinion_answers`) and one, `case_pipeline_runs`, by issue #90. `mtb_members`
+and `meeting_sessions` are in the RLS-on list since 2026-12-10 (issue #92,
+see below), and `meeting_participants` — not covered by that check — went on
+with them. Re-run the `relrowsecurity` query after applying them rather than
+trusting this list.
 
 The check confirms the two lists below rather than changing them.
 `forcerowsecurity`
@@ -176,12 +266,20 @@ turns RLS on for the three `case_document_*` tables and for
 `case_pipeline_runs` owner-read policy and takes the `pipeline_*` RPCs
 away from `anon`/`authenticated`.
 
-**RLS NOT enabled — wide open at the table level:**
+**RLS NOT enabled — wide open at the table level** (this is the live
+database; the issue #90/#91 migrations close most of it, and each entry
+below says which part they close):
 - `cases`, `case_documents` — both have `CREATE POLICY` statements defined
   but RLS is never switched on for the table, so none of those policies
   actually run. Any authenticated (or, per the blanket grant, even `anon`)
   client can read/write these tables directly, relying purely on the app
   not doing anything malicious client-side.
+  - **`cases` and `case_documents` — closed by issue #91.**
+    `20261210_issue91_case_tables_rls.sql` replaces the `USING (true)`
+    policies with owner-scoped ones (plus a viewer-scoped SELECT on
+    `case_documents`), adds the missing DELETE/INSERT policies, and turns
+    RLS on — pending application, behind issue #90's deploy. Until it is
+    applied, everything in this bullet still holds for those two tables.
 - `mtb_members`, `meeting_sessions`, `meeting_participants` — **no longer in
   this group**: RLS enabled 2026-12-10 (issue #92, see above). They had the
   same dormant-policies shape as `cases` until then, and were the reason a
@@ -193,16 +291,25 @@ away from `anon`/`authenticated`.
   `cases_viewer_safe` (above), which nulls it for non-owners — this closes
   that one concrete leak without enabling RLS on `cases` itself, which
   remains fully open at the table level (a direct REST/anon query against
-  `cases` still returns `patient_name` unfiltered).
+  `cases` still returns `patient_name` unfiltered). **Issue #91 finishes
+  the job**: `cases` gets owner-only SELECT policies and no member policy at
+  all, so once applied a non-owner's raw read of `cases` returns zero rows
+  and `patient_name` only ever travels through the masked view — and the
+  view itself is narrowed with `WHERE public.can_view_case(c.id)`, so an
+  unrelated signed-in caller gets zero rows; owners/coordinators see
+  `patient_name`, members/board owners get the row with it masked (see its
+  entry above).
 - `profiles` — **no longer in this group**: verified RLS-enabled live (see
   above). Note `whatsapp_number` (PII) is still readable by every signed-in
   user through the view-all SELECT policy.
-- `case_additional_documents`, `case_follow_ups`, `case_treatment_plans`,
-  `case_treatment_followups`, `opinion_answers`, `whatsapp_otps` — **no
-  policies defined at all**, and no RLS — fully open via the blanket grants.
-  This subset is the most sensitive: `whatsapp_otps` holds OTP hashes, and
-  `case_treatment_plans`/`case_treatment_followups` hold clinical treatment
-  data.
+- `whatsapp_otps` — **no policies defined at all**, and no RLS — fully open
+  via the blanket grants; it holds OTP hashes. The rest of this former
+  group — `case_additional_documents`, `case_follow_ups`,
+  `case_treatment_plans`, `case_treatment_followups`, `opinion_answers` —
+  **closed by issue #91**: `20261210_issue91_case_tables_rls.sql` gives
+  them owner policies (viewer SELECT where the member UI reads them) and
+  turns RLS on, pending application. That removes the "clinical treatment
+  data readable by anyone" half of this finding.
 - `case_document_redactions`, `case_document_versions`,
   `case_document_retention` — same "policies defined, RLS not switched on"
   pattern as the first group above, but this one was **deliberate and
@@ -215,17 +322,38 @@ away from `anon`/`authenticated`.
   the document Lambdas run on `SUPABASE_SERVICE_ROLE_KEY`. See
   `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
-**To enable enforcement** for the remaining tables that already have
-policies defined (dead code, ready to activate): `ALTER TABLE <table> ENABLE
-ROW LEVEL SECURITY;`. Note most existing policies use `USING (true)` for
-reads ("view all"), so enabling RLS alone would formally turn it on without
-actually restricting access — the policies themselves would need tightening
-first to be meaningfully protected. Issue #92 is the worked example: it
-wrote the policies for `meeting_sessions`/`meeting_participants`/
-`mtb_members` *before* flipping the switch, because the dormant ones were
-either members-only (locking owners out) or `USING (true)`. See
-`docs/LEGACY_AND_KNOWN_ISSUES.md` for the standing security-finding list this
-belongs to.
+**Where enforcement stands** (was: "the 10 tables that already have policies
+defined are dead code, ready to activate — just `ENABLE ROW LEVEL
+SECURITY`", which is no longer the whole story):
+
+- **Applied live:** `profiles`, `case_opinions`, `case_questions`, `mtbs`,
+  `mtb_cases` (2026-09-27 and earlier), and — since 2026-12-10 (issue #92) —
+  `meeting_sessions`, `meeting_participants`, `mtb_members`.
+- **Written, pending application:** the seven case tables in issue #91
+  (`20261210_issue91_case_tables_rls.sql`, behind #90's Lambda deploy) and —
+  as issue #90's own step 3 — the three `case_document_*` tables plus
+  `case_pipeline_runs` (`20261015_redaction_tables_rls_grants.sql`,
+  whose header still says NOT YET APPLIED). Issue #90 is merged on main
+  (#99); both still wait for the Lambda redeploy before the migrations are
+  applied. Note that merely enabling RLS was never enough for `cases`: its
+  dormant read policy is `USING (true)`, so #91 replaces the policies first
+  and enables second, in the same file.
+- **Still open afterwards:** `whatsapp_otps`, and the blanket `anon` grants
+  on all of them. `feedback` and the meeting-transcript tables have scoped
+  policies that do apply but were not part of the 2026-09-29 check above.
+
+For the remaining tables that already have policies defined (dead code,
+ready to activate), enforcement is a plain `ALTER TABLE <table> ENABLE ROW
+LEVEL SECURITY;`. Note most existing policies use `USING (true)` for reads
+("view all"), so enabling RLS alone would formally turn it on without
+actually restricting access — the policies themselves need tightening first
+to be meaningfully protected. Issue #92 is the worked example: it wrote the
+policies for `meeting_sessions`/`meeting_participants`/`mtb_members`
+*before* flipping the switch, because the dormant ones were either
+members-only (locking owners out) or `USING (true)`.
+
+See `docs/LEGACY_AND_KNOWN_ISSUES.md` for the standing security-finding list
+this belongs to.
 
 ## Realtime publication
 
@@ -250,7 +378,11 @@ Two constraints that decide what a subscription can actually do:
   For an RLS-off table there is no scoping at all: publishing it streams
   every row to every authenticated subscriber, which is why the pipeline and
   treatment tables are deliberately left unpublished. A client-side
-  `filter:` is a delivery convenience, never an access boundary.
+  `filter:` is a delivery convenience, never an access boundary. `cases` is
+  the case this rule was written about: with issue #91's
+  `20261210_issue91_case_tables_rls.sql` applied, its owner-only SELECT
+  policy makes the owner's `owner_id=eq.` subscription genuinely
+  server-enforced and gives a member nothing at all (see the last bullet).
 - **Deletes are the hard case, and mostly can't be handled by payload.**
   Read `realtime.apply_rls()` if in doubt — it is the authority, and two of
   its rules govern everything here. First, `if not is_rls_enabled or action =
@@ -271,12 +403,23 @@ Two constraints that decide what a subscription can actually do:
     carries whatever the replica identity holds — for `cases` (default
     identity) that is `{id}` and nothing else, which is why the `cases` DELETE
     subscription in `CasesContext` can safely run unfiltered: a bare uuid
-    discloses nothing, and a filtered one would never match.
+    discloses nothing, and a filtered one would never match. After issue #91
+    `cases` crosses to the other branch of that rule (RLS on → old_record
+    stripped to primary-key columns) and the payload is `{id}` for the
+    opposite reason — the conclusion, and the subscription, are unchanged.
 - **Payloads are raw base-table rows.** Realtime replays the WAL row, so it
   cannot route through `cases_viewer_safe`, and RLS cannot help: RLS filters
   rows, not columns. A `cases` subscription therefore always ships
-  `patient_name`. That is why no MTB-member-facing surface subscribes to
-  `cases` — see the Realtime section in `docs/LEGACY_AND_KNOWN_ISSUES.md`.
+  `patient_name` — to whoever the SELECT policy lets see the row, which
+  after issue #91 means the owner and their linked coordinator only, since a
+  member has no `cases` SELECT policy and so receives **zero** INSERT/UPDATE
+  events (DELETEs bypass the RLS check entirely and arrive for everyone, but
+  on an RLS-enabled table their payload is primary-key columns only — a bare
+  uuid, no `patient_name` and no other case data). That is the mechanism
+  behind the "members never receive `patient_name` through Realtime" half of
+  issue #91, and it is also why no MTB-member-facing surface subscribes to
+  `cases` in the first place — see the Realtime section in
+  `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
 ## Triggers
 
@@ -287,12 +430,17 @@ Two constraints that decide what a subscription can actually do:
 - `trg_cases_delete_role` / `enforce_case_delete_role()` (`SECURITY DEFINER`,
   `20260928_sdc_archive_not_delete.sql`) — `BEFORE DELETE ON cases`. Raises if
   the caller's `profiles.role` is `site_data_coordinator`: that role may
-  archive a case but never delete one. A trigger rather than an RLS policy
-  because RLS is off on `cases`, so a DELETE policy would never be evaluated.
+  archive a case but never delete one. Written as a trigger rather than an
+  RLS policy because RLS was off on `cases` at the time — issue #91 turns it
+  on, but the trigger stays: a DELETE policy would only govern the browser's
+  own direct delete, while this also fires for the service role and the
+  `SECURITY DEFINER` RPCs that RLS never evaluates (and a RESTRICTIVE policy
+  expressing the same rule would be strictly narrower than that).
   `auth.uid()` is NULL for the service role and the pipeline Lambdas, so it
   only fires for a real signed-in coordinator. It guards the `cases` row only
   — `deleteCase` removes child rows (`case_opinions`, `case_documents`, …)
-  first, and those tables are open to every role anyway (see
+  first; those cascade-adjacent deletes are now owner-scoped by #91's
+  policies rather than open to every role (see
   `docs/LEGACY_AND_KNOWN_ISSUES.md`).
 - `trg_profiles_role_immutable` / `enforce_profile_role_immutable()`
   (`SECURITY DEFINER`, `20260927_profiles_access_role.sql`) — `BEFORE UPDATE
@@ -349,7 +497,10 @@ used by the membership clauses (those are personal, `auth.uid()`-scoped) or
 the `RESTRICTIVE` role-blocking policies, which are correctly actor-scoped.
 **Applied live 2026-09-28** and verified via `pg_policies` at the time (the
 `mtbs` INSERT/UPDATE, `mtb_cases` owner SELECT, and both case-owner DELETE
-policies reference it); issue #92's three tables add to that set.
+policies reference it); issue #92's three tables add to that set. Issue #91's
+pending policies use it too for the case-table owner policies, the `mtb_cases`
+INSERT/DELETE checks and the `cases_viewer_safe` name mask, as does
+`can_view_case()`.
 
 **Case edits and pipeline runs** — all `SECURITY DEFINER`, defined in
 `20260918_case_pipeline_runs.sql` (+ `20260918_*` follow-ups) and
