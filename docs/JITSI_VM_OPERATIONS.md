@@ -146,7 +146,9 @@ for health checks):
 
 - `/start-jitsi` and `/status` take the meeting **join ticket** in an
   `X-Join-Ticket` header (jitsi-frontend sends it); the backend looks it up
-  in `meeting_join_tickets` and rejects expired ones.
+  in `meeting_join_tickets` and rejects expired ones. A live
+  `session_heartbeat` refreshes the same ticket's `expires_at` to
+  `now() + 2 hours`, so an active meeting's ticket does not lapse.
 - `/stop-jitsi` and `/reap-idle` take **only** a Google ID token
   (`Authorization: Bearer`), and a join ticket is refused on both, or any
   participant could end everyone's meeting. The worker mints for audience

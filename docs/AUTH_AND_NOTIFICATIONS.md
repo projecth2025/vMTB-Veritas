@@ -272,8 +272,10 @@ joinable when the endpoint is down):
   already ended the row, which is what tells the tab to join-or-create again.
 
 The ticket is not consumed, so a refresh or a rejoin re-binds cleanly, and it
-stays valid until `expires_at`. Full action contract: the file's header
-comment.
+stays valid until `expires_at` — initially 2 hours, moved forward to
+`now() + 2 hours` on every live `session_heartbeat` so a meeting longer than
+that keeps its heartbeat and `participant_leave` working. Full action
+contract: the file's header comment.
 
 ## Notifications
 
