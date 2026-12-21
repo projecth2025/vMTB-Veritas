@@ -64,6 +64,25 @@ From the case state machine (2026-12-01, issue #68).
   re-creates `cases_viewer_safe`, re-applying the 2026-10-10 grants that
   dropping the view would otherwise lose).
 
+From the case-table RLS pass (2026-12-10, issue #91).
+
+- `20261210_issue91_case_tables_rls_rollback.sql` — switches RLS back off on
+  `cases`, `case_documents`, `case_additional_documents`, `case_follow_ups`,
+  `case_treatment_plans`, `case_treatment_followups` and `opinion_answers`,
+  drops the owner/viewer policies this pass added and restores `cases` /
+  `case_documents` to their original `USING (true)` baseline policies. Also
+  restores the pre-#91 `cases_viewer_safe` (no WHERE clause, `auth.uid()` name
+  mask), the three `case_document_*` SELECT policies from 20260914, the
+  20260927 wide-open `mtb_cases` INSERT/DELETE policies and the baseline
+  `USING (true)` SELECT policies on `case_opinions`/`case_questions` (leaving
+  all their RLS enabled — issue #90's for `case_document_*`, 20260927's for the
+  rest), and drops `can_view_case()`. Re-opens every case to any signed-in user
+  and to the anon key, `patient_name` included — a raw REST `select *` on
+  `cases` reads it again even though the app's own paths still go through
+  `cases_viewer_safe`. Table/view grants are untouched (the migration changed
+  none), and the `Reports.tsx` switch to the view is deliberately left in place
+  because it works either way.
+
 From RLS on the meeting and membership tables (2026-12-10, issue #92).
 
 - `20261210_issue92_meeting_tables_rls_rollback.sql` — drops the owner/member

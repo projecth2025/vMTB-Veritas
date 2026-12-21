@@ -61,11 +61,13 @@ the client.
 UI-level restrictions that matter for data integrity — SDC cannot insert
 into `case_opinions`/`case_questions`; MTB Expert cannot insert into `mtbs`
 (create) or `mtb_cases` (add case to MTB) — even via a direct API call
-bypassing the UI. Since issue #92 the same is true of MTB membership:
-`mtb_members` is RLS-on with owner-only writes, and joining/leaving happen
-through `join_mtb_by_code()` / `leave_mtb()` rather than a client INSERT or
-DELETE. Full policy detail: "Row Level Security" in
-`docs/DATABASE_SCHEMA.md`.
+bypassing the UI. Issue #91 also adds the ownership checks for `mtb_cases`:
+adding a case requires owning it and being the board owner or a member;
+removing it requires being the case owner or the board owner. Since issue #92
+the same is true of MTB membership: `mtb_members` is RLS-on with owner-only
+writes, and joining/leaving happen through `join_mtb_by_code()` /
+`leave_mtb()` rather than a client INSERT or DELETE. Full policy detail:
+"Row Level Security" in `docs/DATABASE_SCHEMA.md`.
 
 **`effectiveOwnerId` has a database counterpart, and RLS policies must use
 it.** Any policy written as `auth.uid() = owner_id` is wrong for an SDC,
@@ -372,10 +374,18 @@ mode. The Case field is system-generated and stays read-only even then.
   control — it's a client-side, route-shape check that a bookmarked
   `/case/:id` link (no `?from=mtb`) could bypass. The actual enforcement is
   `cases_viewer_safe` (`docs/DATABASE_SCHEMA.md`), a Postgres view that nulls
-  `patient_name` server-side unless the caller owns the case; every
-  non-owner-reachable read (`CasesContext.getCaseById`/`fetchCaseRow`,
-  `MTBDetail`'s shared-case list) goes through it instead of the raw `cases`
-  table.
+  `patient_name` server-side unless the caller is the effective owner (so a
+  linked coordinator still sees it); every non-owner-reachable read
+  (`CasesContext.getCaseById`/`fetchCaseRow`, `MTBDetail`'s shared-case list,
+  `Reports.tsx`'s member snapshot read) goes through it instead of the raw
+  `cases` table. Issue #91's `20261210_issue91_case_tables_rls.sql` makes
+  that the only route there is: `cases` gets owner-only SELECT policies and
+  **no member policy at all**, so once applied a non-owner's raw read of the
+  table returns zero rows — the view, not the table, is what a member's
+  browser is allowed to see. The view itself is scoped by
+  `public.can_view_case(c.id)` so an unrelated signed-in user gets zero rows
+  (and its child-table SELECTs and the three `case_document_*` policies use
+  the same helper).
 - Polls every 10s while `summaryStatus === 'processing'` to auto-refresh
   once the AI pipeline finishes.
 - **MTB-scoped opinions** — when the case owner views the case, it discovers
@@ -390,7 +400,10 @@ mode. The Case field is system-generated and stays read-only even then.
     (`removeCaseFromMTB`), plus "Add to MTBs", a multi-select of the user's
     MTBs (`addCaseToMTBs`, one batch insert — each `mtb_cases` row fires the
     member notification trigger). Adding requires `summary_status =
-    'verified'` and a non-archived case, matching `MTBDetail`'s rule.
+    'verified'` and a non-archived case, matching `MTBDetail`'s rule, and RLS
+    on `mtb_cases` enforces that the caller owns the case and is the board
+    owner or a member; removing is restricted to the case owner or board
+    owner.
   - *Archive case* / *Restore case*: `archiveCase` calls the `archive_case`
     RPC, which sets `archived_at` **and removes the case from all MTBs**;
     restoring (`unarchiveCase`, also from the archived banner at the top of
