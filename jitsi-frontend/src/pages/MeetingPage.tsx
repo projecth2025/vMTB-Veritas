@@ -276,9 +276,10 @@ export default function MeetingPage() {
     debugLog('[INIT] MTB ID:', meetingParams.mtbId)
     debugLog('[INIT] MTB Name:', meetingParams.mtbName)
 
-    // Take the ticket off the address bar. It is redeemable for two hours and
-    // the address bar is what a screen share shows, so it is stashed per-room
-    // in sessionStorage and read back from there on a mid-meeting refresh.
+    // Take the ticket off the address bar. Its expiry rolls forward on each
+    // heartbeat while the meeting is live, and the address bar is what a screen
+    // share shows, so it is stashed per-room in sessionStorage and read back
+    // from there on a mid-meeting refresh.
     let ticket = meetingParams.ticket
     if (ticket) {
       rememberTicket(meetingParams.roomName, ticket)
@@ -326,6 +327,9 @@ export default function MeetingPage() {
         roomName: meetingParams.roomName,
         mtbId: meetingParams.mtbId,
         mtbName: meetingParams.mtbName || undefined,
+        // Every analytics call is gated on the join ticket (issue #92);
+        // without it initialize disables itself rather than guessing.
+        ticket: ticketRef.current,
       }).then((success) => {
         debugLog('[INIT] Analytics initialized:', success)
       })

@@ -251,9 +251,11 @@ export function CasesProvider({ children }: { children: ReactNode }) {
   // For a clinician/mtb_expert this is just their own id; for a
   // site_data_coordinator it's the linked clinician's id, so every
   // case/MTB read+write below lands on and reads as the clinician's own
-  // data. MTB *membership* (joinMTB/leaveMTB) is a personal relationship,
-  // not a clinician-delegated one, so those two call sites deliberately
-  // use `ownUserId` instead -- see the comments at each site.
+  // data. MTB *membership* is a personal relationship, not a
+  // clinician-delegated one: joinMTB/leaveMTB go through the
+  // join_mtb_by_code()/leave_mtb() RPCs, which use auth.uid() server-side
+  // (issue #92), and the membership read below uses `ownUserId` instead --
+  // see the comments at each site.
   const userId = effectiveOwnerId;
   const ownUserId = user?.id ?? null;
   const [cases, setCases] = useState<Case[]>([]);
@@ -825,43 +827,40 @@ export function CasesProvider({ children }: { children: ReactNode }) {
 
   const joinMTB = useCallback(async (joinCode: string) => {
     if (!userId) throw new Error('User not authenticated');
-    const { data: mtb, error: mtbError } = await supabase
-      .from('mtbs')
-      .select('id, owner_id')
-      .eq('join_code', joinCode)
-      .maybeSingle();
-    if (mtbError) throw mtbError;
-    if (!mtb) throw new Error('Invalid join code');
 
-    // Prevent owner from joining their own MTB (userId here is the
-    // effective owner, so this correctly also blocks an SDC from "joining"
-    // an MTB their own linked clinician owns).
-    if (mtb.owner_id === userId) {
-      throw new Error('You cannot join your own MTB');
+    // One server path for the whole join (issue #92): join_mtb_by_code
+    // checks the code, refuses your own board and writes the membership row
+    // itself. The browser used to read mtbs by join_code and insert into
+    // mtb_members -- both closes once RLS is on (the RPC is SECURITY
+    // DEFINER, so it neither needs nor gets those rights). Membership stays
+    // personal: the RPC records auth.uid(), never the effective owner, so an
+    // SDC joining by code doesn't silently enroll their linked clinician.
+    const { error } = await supabase.rpc('join_mtb_by_code', { p_join_code: joinCode });
+    if (error) {
+      // The RPC's PL/pgSQL messages, mapped back to what the dialog used to
+      // say. Anything else (network, a real failure) is thrown as-is.
+      if (error.message.includes('INVALID_JOIN_CODE')) {
+        throw new Error('Invalid join code');
+      }
+      if (error.message.includes('OWN_MTB')) {
+        throw new Error('You cannot join your own MTB');
+      }
+      throw error;
     }
 
-    // Membership is a personal relationship, not clinician-delegated (see
-    // the ownUserId comment above CasesProvider) -- an SDC joining an MTB
-    // by typing in a join code shouldn't silently enroll the clinician,
-    // who may not know about it. Use ownUserId, not the effective userId.
-    const { error } = await supabase.from('mtb_members').insert({ mtb_id: mtb.id, user_id: ownUserId });
-    if (error) throw error;
     // Member and case counts for the joined board aren't known locally.
     await refetchMTBs();
-  }, [userId, ownUserId, refetchMTBs]);
+  }, [userId, refetchMTBs]);
 
   const leaveMTB = useCallback(async (mtbId: string) => {
     if (!ownUserId) throw new Error('User not authenticated');
 
-    // Remove user from mtb_members -- ownUserId to match the personal-
-    // membership insert in joinMTB above.
-    const { error } = await supabase
-      .from('mtb_members')
-      .delete()
-      .eq('mtb_id', mtbId)
-      .eq('user_id', ownUserId);
-
+    // The counterpart server path (issue #92): leave_mtb deletes only the
+    // caller's own membership row, which is the one thing the new RLS
+    // policies no longer let this browser do for itself.
+    const { error } = await supabase.rpc('leave_mtb', { p_mtb_id: mtbId });
     if (error) throw error;
+
     setMTBs(prev => prev.filter(m => m.id !== mtbId));
   }, [ownUserId]);
 

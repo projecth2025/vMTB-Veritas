@@ -3,6 +3,14 @@
 -- ============================================
 -- Run this SQL in your Supabase SQL Editor
 -- This creates the tables needed for meeting analytics tracking
+--
+-- HISTORICAL REFERENCE: the live schema and its policies are tracked in
+-- main/supabase/migrations/ (tables from 20260801155807_remote_schema.sql,
+-- liveness from 20261128_issue67_meeting_session_liveness.sql). Since issue
+-- #92 the RLS section below is the policy set applied by
+-- 20261210_issue92_meeting_tables_rls.sql -- keep the two in step if you
+-- edit either. Note `mtb_members` (not created here) is in the same
+-- migration.
 
 -- ============================================
 -- 1. Meeting Sessions Table
@@ -66,53 +74,57 @@ ALTER TABLE meeting_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE meeting_participants ENABLE ROW LEVEL SECURITY;
 
 -- ============================================
--- 4. RLS Policies for meeting_sessions
+-- 4. RLS Policies for meeting_sessions (issue #92)
 -- ============================================
 
--- Allow authenticated users to view meeting sessions for MTBs they belong to
-CREATE POLICY "Users can view meeting sessions for their MTBs"
+-- The MTB owner (effective_owner_id(), since owners are never in
+-- mtb_members) or a member may read a session. Everyone else -- anon
+-- included -- matches no policy and gets zero rows.
+CREATE POLICY "MTB owner and members can view sessions"
     ON meeting_sessions FOR SELECT
     USING (
-        mtb_id IN (
-            SELECT mtb_id FROM mtb_members WHERE user_id = auth.uid()
+        EXISTS (
+            SELECT 1 FROM mtbs m
+            WHERE m.id = meeting_sessions.mtb_id
+              AND m.owner_id = (SELECT public.effective_owner_id())
         )
+        OR public.is_mtb_member(meeting_sessions.mtb_id)
     );
 
--- Allow service role and anon key to insert/update meeting sessions
--- (needed for the Jitsi frontend which uses anon key)
-CREATE POLICY "Service can insert meeting sessions"
-    ON meeting_sessions FOR INSERT
-    WITH CHECK (true);
-
-CREATE POLICY "Service can update meeting sessions"
-    ON meeting_sessions FOR UPDATE
-    USING (true)
-    WITH CHECK (true);
+-- No INSERT/UPDATE/DELETE policy: no client writes this table any more.
+-- The widget used to insert and heartbeat here with the anon key; that
+-- moved to the meeting_participant_identity Edge Function (service role,
+-- ticket-gated) when RLS went on, so the old "Service can insert/update"
+-- policies -- which were open to every anon caller, not just the service
+-- role -- are gone rather than left as a hole.
 
 -- ============================================
--- 5. RLS Policies for meeting_participants
+-- 5. RLS Policies for meeting_participants (issue #92)
 -- ============================================
 
--- Allow authenticated users to view participants for their MTB meetings
-CREATE POLICY "Users can view meeting participants for their MTBs"
+-- Read through the session: the same owner-or-member test, one hop up.
+CREATE POLICY "MTB owner and members can view participants"
     ON meeting_participants FOR SELECT
     USING (
-        meeting_session_id IN (
-            SELECT ms.id FROM meeting_sessions ms
-            JOIN mtb_members mm ON ms.mtb_id = mm.mtb_id
-            WHERE mm.user_id = auth.uid()
+        EXISTS (
+            SELECT 1 FROM meeting_sessions ms
+            WHERE ms.id = meeting_participants.meeting_session_id
+              AND (
+                    EXISTS (
+                        SELECT 1 FROM mtbs m
+                        WHERE m.id = ms.mtb_id
+                          AND m.owner_id = (SELECT public.effective_owner_id())
+                    )
+                    OR public.is_mtb_member(ms.mtb_id)
+              )
         )
     );
 
--- Allow service role and anon key to insert/update participants
-CREATE POLICY "Service can insert meeting participants"
-    ON meeting_participants FOR INSERT
-    WITH CHECK (true);
-
-CREATE POLICY "Service can update meeting participants"
-    ON meeting_participants FOR UPDATE
-    USING (true)
-    WITH CHECK (true);
+-- Same as above: rows are created, heartbeated and closed server-side by
+-- the Edge Function after it verifies the join ticket, so there is no
+-- client INSERT/UPDATE policy. The column grants the browser used to hold
+-- (left_at/duration_seconds/left_reason, then last_heartbeat) still exist
+-- but match no policy, i.e. they are dead letters.
 
 -- ============================================
 -- 6. Helper Functions

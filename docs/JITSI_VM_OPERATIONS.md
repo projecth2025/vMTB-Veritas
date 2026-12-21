@@ -100,9 +100,14 @@ it. The guards live in `evaluate_stop_guards()` and are shared with
    definition of live/stale/ended — issue #67) → skip;
 5. **VM traffic** — the VM sent + received at least
    `VM_ACTIVE_TRAFFIC_BYTES` (default 1 MB) over the last `VM_IDLE_MINUTES`,
-   read from Cloud Monitoring → skip. Guard 4 alone is forgeable:
-   `meeting_sessions` has RLS off, so anyone with the public anon key could
-   mark a live meeting ended. Traffic can't be faked from a browser. October
+   read from Cloud Monitoring → skip. Guard 4 alone was forgeable:
+   `meeting_sessions` had RLS off until issue #92, so anyone with the public
+   anon key could keep a stale heartbeat fresh or mark a live meeting ended.
+   Since then the table is RLS-on with no client write path at all — the
+   widget's heartbeat goes through the ticket-gated
+   `meeting_participant_identity` Edge Function — so the traffic guard is
+   the backstop rather than the only unfakeable signal. Traffic can't be
+   faked from a browser either way. October
    2026 data per 10 min: idle ≤ 0.3 MB, a 2-person audio-only call ~6 MB;
    bots loading the Jitsi page (~5 MB) only push the stop to the next tick.
 
@@ -141,7 +146,9 @@ for health checks):
 
 - `/start-jitsi` and `/status` take the meeting **join ticket** in an
   `X-Join-Ticket` header (jitsi-frontend sends it); the backend looks it up
-  in `meeting_join_tickets` and rejects expired ones.
+  in `meeting_join_tickets` and rejects expired ones. A live
+  `session_heartbeat` refreshes the same ticket's `expires_at` to
+  `now() + 2 hours`, so an active meeting's ticket does not lapse.
 - `/stop-jitsi` and `/reap-idle` take **only** a Google ID token
   (`Authorization: Bearer`), and a join ticket is refused on both, or any
   participant could end everyone's meeting. The worker mints for audience

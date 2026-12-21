@@ -1,17 +1,29 @@
 import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
+import { FUNCTION_NAME, REQUEST_TIMEOUT_MS } from './meetingIdentity';
 
 /**
  * Meeting Analytics Service - Correct Flow
  *
+ * SINCE ISSUE #92 every call this file makes goes through the
+ * meeting_participant_identity Edge Function with the join ticket (actions
+ * `session_sync`, `session_heartbeat`, `participant_leave`). RLS on
+ * meeting_sessions / meeting_participants means this page -- anon, no login
+ * -- can no longer read or write those tables directly, and the server takes
+ * the board and room from the ticket rather than from this page's URL params.
+ * The rules below are unchanged; only the transport moved.
+ *
  * PRINCIPLES:
- * 1. Frontend ONLY creates/updates its OWN records: its own participant row's
- *    leave/heartbeat columns, and the shared session's heartbeat.
- * 2. Frontend NEVER closes/modifies other meetings' rows, and NEVER ends a
- *    session -- only the server-side reaper does that.
+ * 1. This page ONLY ever touches its OWN records -- and since #92 it does so
+ *    by asking the Edge Function, never by writing a table itself: its own
+ *    participant row's leave/heartbeat columns, and the shared session's
+ *    heartbeat.
+ * 2. This page NEVER asks to close or modify other meetings' rows, and never
+ *    ends a session -- only the server-side reaper does that.
  * 3. "Is this meeting live?" is defined ONCE, in SQL: the
  *    meeting_session_status view (3-minute heartbeat cutoff), see
  *    main/supabase/migrations/20261128_issue67_meeting_session_liveness.sql.
- *    Readers ask for effective_status = 'live' instead of re-deriving it.
+ *    session_sync asks the server for a row that view calls 'live' instead of
+ *    re-deriving liveness here.
  * 4. The session ends when the heartbeats stop, and only the server ends it
  *    (issue #67: a browser cannot prove the room is empty -- participant rows
  *    only exist for people who bound a ticket -- and one participant's leave
@@ -21,14 +33,15 @@ import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
  *    server-side reaper, never by this file.
  *
  * FLOW:
- * 1. User joins → look for a session with effective_status 'live'
+ * 1. User joins → session_sync: look for a session the server calls 'live'
+ *    for this ticket's board and room
  *    - Found? Join that session
  *    - Not found? Create NEW session (stale ones are left alone; the reaper
  *      closes them)
- * 2. While in meeting → heartbeat every 30s on the session AND on our own
- *    participant row (that row is written server-side on join; we only ever
- *    update its heartbeat and leave columns). If the session row comes back
- *    already 'ended' -- this tab slept past the cut-off -- join-or-create
+ * 2. While in meeting → session_heartbeat every 30s on the session AND on our
+ *    own participant row (that row is written server-side on join; we only
+ *    ever update its heartbeat and leave columns). If the server comes back
+ *    session_active: false -- this tab slept past the cut-off -- join-or-create
  *    runs again so we stop beating a dead row.
  * 3. User leaves (Jitsi event) or closes the tab → mark OUR participant row
  *    left. That's all. The session stays 'active' until the reaper closes it
@@ -48,36 +61,32 @@ import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
  * nothing more -- their row is theirs to heartbeat and to close.
  */
 
-export interface MeetingSession {
-  id: string;
-  mtb_id: string;
-  room_name: string;
-  started_at: string;
-  ended_at: string | null;
-  total_duration_seconds: number | null;
+/**
+ * The join-ticket responses the Edge Function returns for the session
+ * actions (issue #92). The raw meeting_sessions / meeting_participants rows
+ * are no longer fetched here at all, so there is no local row shape any more:
+ * session_sync answers with just the id and the running head-count, and
+ * session_heartbeat with whether the row is still alive.
+ */
+interface SessionSyncResponse {
+  session_id: string;
   max_participants: number;
-  status: 'active' | 'ended';
-  /** From the meeting_session_status view; the one definition of liveness. */
-  effective_status?: 'live' | 'stale' | 'ended';
-  last_heartbeat: string;
 }
 
-export interface MeetingParticipant {
-  id: string;
-  meeting_session_id: string;
-  participant_id: string;
-  display_name: string | null;
-  joined_at: string;
-  left_at: string | null;
-  last_heartbeat: string;
-  duration_seconds: number | null;
-  left_reason: string | null;
+interface SessionHeartbeatResponse {
+  session_active: boolean;
 }
 
 export interface MeetingParams {
   roomName: string;
   mtbId: string;
   mtbName?: string;
+  /**
+   * The opaque join ticket from the meeting URL (see meetingIdentity.ts).
+   * Every call this service makes is gated on it (issue #92), so without one
+   * analytics are disabled rather than attempted anonymously.
+   */
+  ticket: string | null;
 }
 
 // Heartbeat interval - send heartbeat every 30 seconds
@@ -86,17 +95,18 @@ const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 // The liveness cut-off itself lives in SQL, in public.meeting_session_status
 // (main/supabase/migrations/20261128_issue67_meeting_session_liveness.sql):
 // 3 minutes = 6 missed heartbeats. Nothing on this side computes it any more
-// -- join-or-create asks the view, and the reaper closes what ages out. The
-// VM guards keep the same number as a constant (VM_ACTIVE_GRACE_MINUTES /
-// VM_HEARTBEAT_GRACE_MINUTES, both 3).
+// -- session_sync asks the Edge Function, which asks the view, and the reaper
+// closes what ages out. The VM guards keep the same number as a constant
+// (VM_ACTIVE_GRACE_MINUTES / VM_HEARTBEAT_GRACE_MINUTES, both 3).
 
 export class MeetingAnalyticsService {
   private supabase = getSupabaseClient();
   private meetingSessionId: string | null = null;
   private currentParticipantId: string | null = null;
   private params: MeetingParams | null = null;
+  /** The join ticket every Edge Function call is made with (issue #92). */
+  private ticket: string | null = null;
   private participantCount: number = 0;
-  private maxParticipants: number = 0;
   private isTracking: boolean = false;
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private hasEnded: boolean = false;
@@ -127,7 +137,17 @@ export class MeetingAnalyticsService {
       return false;
     }
 
+    // Every call this service makes is gated on the join ticket (issue #92):
+    // without one there is no credential to present to the Edge Function, so
+    // analytics are skipped instead of attempted anonymously. Links minted
+    // before the ticket flow still exist and simply record no session.
+    if (!params.ticket) {
+      console.warn('[ANALYTICS] ⚠️ No join ticket; meeting analytics disabled');
+      return false;
+    }
+
     this.params = params;
+    this.ticket = params.ticket;
     this.hasEnded = false;
 
     // Set up visibility change handler (for extra heartbeat when tab becomes hidden)
@@ -166,7 +186,7 @@ export class MeetingAnalyticsService {
 
     this.currentParticipantId = participantId;
 
-    // Get or create meeting session
+    // Get or create meeting session (through the Edge Function, issue #92)
     await this.getOrCreateMeetingSession();
 
     if (!this.meetingSessionId) {
@@ -174,9 +194,9 @@ export class MeetingAnalyticsService {
       return;
     }
 
-    // Update participant count
+    // Update participant count -- carried by the first heartbeat, which
+    // startHeartbeat fires immediately below.
     this.participantCount = 1;
-    await this.updateMaxParticipants();
 
     // Start heartbeat
     this.startHeartbeat();
@@ -185,62 +205,42 @@ export class MeetingAnalyticsService {
   }
 
   /**
-   * Get existing recent session OR create a new one.
-   * "Recent" is not decided here: the meeting_session_status view already
-   * computes effective_status from the shared 3-minute cut-off, and we join
-   * only a row it calls 'live'.
+   * Get existing recent session OR create a new one, through the
+   * meeting_participant_identity Edge Function (`session_sync`) -- issue #92:
+   * with RLS on meeting_sessions this page can no longer read or insert those
+   * rows itself, and the server takes the board and room from the ticket
+   * rather than trusting this page's URL params.
+   *
+   * "Recent" is not decided here either: the server asks the
+   * meeting_session_status view, which already computes effective_status from
+   * the shared 3-minute cut-off, and joins only a row it calls 'live'. Stale
+   * rows are left alone; the reaper closes them.
    */
   private async getOrCreateMeetingSession(): Promise<void> {
-    if (!this.supabase || !this.params) return;
+    if (!this.supabase || !this.ticket) return;
 
     try {
-      // Query for a LIVE session only (status='active' AND heartbeat fresh).
-      // Stale rows come back as 'stale' and are therefore never matched.
-      const { data: existingSession, error: fetchError } = await this.supabase
-        .from('meeting_session_status')
-        .select('*')
-        .eq('room_name', this.params.roomName)
-        .eq('effective_status', 'live')
-        .order('started_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();  // Returns null if not found, no error
+      const { data, error } = await this.supabase.functions.invoke(
+        FUNCTION_NAME,
+        {
+          method: 'POST',
+          body: { action: 'session_sync', ticket: this.ticket },
+          timeout: REQUEST_TIMEOUT_MS,
+        },
+      );
 
-      if (fetchError) {
-        console.error('[ANALYTICS] Error checking for session:', fetchError);
-      }
-
-      if (existingSession) {
-        // Found a recent active session - join it
-        this.meetingSessionId = existingSession.id;
-        this.maxParticipants = existingSession.max_participants || 0;
-        // Debug logging removed for security (F9)
+      if (error) {
+        console.error('[ANALYTICS] ❌ Error syncing meeting session:', error);
         return;
       }
 
-      // No recent session found - create a new one
-      // Note: We do NOT close/modify stale sessions, we just ignore them
-      // Debug logging removed for security (F9)
-      
-      const now = new Date().toISOString();
-      const { data: newSession, error: insertError } = await this.supabase
-        .from('meeting_sessions')
-        .insert({
-          mtb_id: this.params.mtbId,
-          room_name: this.params.roomName,
-          started_at: now,
-          last_heartbeat: now,
-          status: 'active',
-          max_participants: 1,
-        })
-        .select()
-        .single();
-
-      if (insertError) {
-        console.error('[ANALYTICS] ❌ Error creating session:', insertError);
+      const session = data as SessionSyncResponse | null;
+      if (!session?.session_id) {
+        console.error('[ANALYTICS] ❌ session_sync returned no session id');
         return;
       }
 
-      this.meetingSessionId = newSession.id;
+      this.meetingSessionId = session.session_id;
       // Debug logging removed for security (F9)
 
     } catch (error) {
@@ -278,52 +278,49 @@ export class MeetingAnalyticsService {
   /**
    * Send a heartbeat update: the shared session row (so every reader sees the
    * room is alive) and our own participant row (so the reaper can tell that
-   * this tab is still there -- issue #67).
+   * this tab is still there -- issue #67). Both are done server-side by the
+   * `session_heartbeat` action (issue #92), which beats the session only when
+   * it is still 'active' -- a tab that slept past the cut-off comes back to a
+   * row the reaper already ended, and beating it would keep nobody informed
+   * while making this tab think it is still in a live session.
    *
-   * The session row is updated with a status='active' filter on purpose: a
-   * tab that slept past the cut-off comes back to a row the reaper already
-   * ended, and beating it would keep nobody informed while making this tab
-   * think it is still in a live session. If no row comes back, the session is
-   * over -- join-or-create again, which starts a fresh one if nobody is there.
+   * `session_active: false` means the row is gone or ended: join-or-create
+   * again, which starts a fresh one if nobody is there.
    *
-   * The participant row was inserted server-side on join, so this browser only
-   * knows its (session, participant) key: a filtered UPDATE is enough, no read
-   * needed, and it can only ever touch the row that is still open for THIS
-   * participant id.
+   * The count goes along with the beat -- it is how max_participants is
+   * maintained now that nothing here writes the session row (the server only
+   * raises the stored value, never lowers it).
    */
   private async sendHeartbeat(): Promise<void> {
-    if (!this.supabase || !this.meetingSessionId || this.hasEnded) return;
+    if (!this.supabase || !this.ticket || !this.meetingSessionId || this.hasEnded) return;
 
     try {
-      const now = new Date().toISOString();
-
-      const { data: updated, error } = await this.supabase
-        .from('meeting_sessions')
-        .update({ last_heartbeat: now })
-        .eq('id', this.meetingSessionId)
-        .eq('status', 'active')
-        .select('id');
+      const { data, error } = await this.supabase.functions.invoke(
+        FUNCTION_NAME,
+        {
+          method: 'POST',
+          body: {
+            action: 'session_heartbeat',
+            ticket: this.ticket,
+            meeting_session_id: this.meetingSessionId,
+            participant_id: this.currentParticipantId,
+            participant_count: Math.max(1, this.participantCount),
+          },
+          timeout: REQUEST_TIMEOUT_MS,
+        },
+      );
 
       if (error) {
         console.error('[ANALYTICS] Heartbeat error:', error.message);
-      } else if (!updated || updated.length === 0) {
+        return;
+      }
+
+      const beat = data as SessionHeartbeatResponse | null;
+      if (beat && beat.session_active === false) {
         // Row gone or already ended (our tab was away past the cut-off).
         // Re-join or start a session instead of heartbeating a dead row.
         // Debug logging removed for security (F9)
         await this.getOrCreateMeetingSession();
-      }
-
-      if (this.currentParticipantId && this.meetingSessionId) {
-        const { error: participantError } = await this.supabase
-          .from('meeting_participants')
-          .update({ last_heartbeat: now })
-          .eq('meeting_session_id', this.meetingSessionId)
-          .eq('participant_id', this.currentParticipantId)
-          .is('left_at', null);
-
-        if (participantError) {
-          console.error('[ANALYTICS] Participant heartbeat error:', participantError.message);
-        }
       }
     } catch (error) {
       console.error('[ANALYTICS] Heartbeat exception:', error);
@@ -344,12 +341,18 @@ export class MeetingAnalyticsService {
 
     // Debug logging removed for security (F9)
 
+    // Count only -- the running total rides on the next session_heartbeat,
+    // which the server folds into max_participants. Nothing here writes the
+    // session row any more (issue #92).
     this.participantCount++;
-    await this.updateMaxParticipants();
   }
 
   /**
-   * Called when a remote participant leaves
+   * Called when a remote participant leaves.
+   *
+   * Count only. Their own tab closes their participant row (or the reaper
+   * does, within the 3-minute cut-off): this browser cannot -- participant_leave
+   * only ever reaches rows belonging to its own ticket's user (issue #92).
    */
   async onParticipantLeft(participantId: string): Promise<void> {
     if (!this.isTracking || !this.meetingSessionId) return;
@@ -357,7 +360,6 @@ export class MeetingAnalyticsService {
 
     // Debug logging removed for security (F9)
 
-    await this.markParticipantLeft(participantId, 'normal');
     this.participantCount = Math.max(0, this.participantCount - 1);
   }
 
@@ -407,63 +409,40 @@ export class MeetingAnalyticsService {
   }
 
   /**
-   * Mark a participant as left by Jitsi participant ID.
+   * Mark a participant as left by Jitsi participant ID, through the
+   * `participant_leave` action (issue #92).
    *
-   * Used for both the local participant (on a clean Jitsi leave, where only
-   * this browser knows the real reason) and remote ones. Writes only the
-   * leave-time columns -- this browser has no UPDATE grant on verified_name,
-   * verified_profession or user_id, so it cannot rewrite a speaker's identity
-   * after the fact even in principle.
+   * Only ever our own row: the server looks the row up by (session,
+   * participant, the ticket's user), so even a mistaken call for somebody
+   * else's id matches nothing. It also writes only the leave-time columns --
+   * this path has no way to rewrite verified_name, verified_profession or
+   * user_id, so a speaker's identity cannot be changed after the fact even in
+   * principle.
    */
   private async markParticipantLeft(participantId: string, reason: string): Promise<void> {
-    if (!this.supabase || !this.meetingSessionId) return;
+    if (!this.supabase || !this.ticket || !this.meetingSessionId) return;
 
     try {
-      const now = new Date();
-      
-      // Find the participant record
-      const { data: participant } = await this.supabase
-        .from('meeting_participants')
-        .select('*')
-        .eq('meeting_session_id', this.meetingSessionId)
-        .eq('participant_id', participantId)
-        .is('left_at', null)
-        .order('joined_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+      const { error } = await this.supabase.functions.invoke(
+        FUNCTION_NAME,
+        {
+          method: 'POST',
+          body: {
+            action: 'participant_leave',
+            ticket: this.ticket,
+            meeting_session_id: this.meetingSessionId,
+            participant_id: participantId,
+            reason,
+          },
+          timeout: REQUEST_TIMEOUT_MS,
+        },
+      );
 
-      if (!participant) return;
-
-      const joinedAt = new Date(participant.joined_at);
-      const durationSeconds = Math.floor((now.getTime() - joinedAt.getTime()) / 1000);
-
-      await this.supabase
-        .from('meeting_participants')
-        .update({
-          left_at: now.toISOString(),
-          duration_seconds: durationSeconds,
-          left_reason: reason,
-        })
-        .eq('id', participant.id);
-
+      if (error) {
+        console.error('[ANALYTICS] Error marking participant left:', error.message);
+      }
     } catch (error) {
       console.error('[ANALYTICS] Error marking participant left:', error);
-    }
-  }
-
-  /**
-   * Update max participants if current count is higher
-   */
-  private async updateMaxParticipants(): Promise<void> {
-    if (!this.supabase || !this.meetingSessionId) return;
-
-    if (this.participantCount > this.maxParticipants) {
-      this.maxParticipants = this.participantCount;
-      
-      await this.supabase
-        .from('meeting_sessions')
-        .update({ max_participants: this.maxParticipants })
-        .eq('id', this.meetingSessionId);
     }
   }
 
@@ -509,8 +488,8 @@ this.isTracking = false;
     this.meetingSessionId = null;
     this.currentParticipantId = null;
     this.params = null;
+    this.ticket = null;
     this.participantCount = 0;
-    this.maxParticipants = 0;
   }
 
   getMeetingSessionId(): string | null {

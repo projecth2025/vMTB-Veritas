@@ -488,8 +488,10 @@ def has_active_meeting(within_minutes: float) -> Optional[bool]:
 def vm_network_bytes(instance_id: str, minutes: float) -> Optional[int]:
     """Bytes the VM sent + received over the last `minutes` (Cloud Monitoring).
 
-    Unlike meeting_sessions - browser-writable while its RLS is off - no
-    client can fake this. Returns None when there are no samples; raises on
+    Unlike meeting_sessions - browser-writable until issue #92 turned its
+    RLS on and moved the heartbeat behind the ticket-gated
+    meeting_participant_identity Edge Function - no client can fake this.
+    Returns None when there are no samples; raises on
     API failure. Callers treat both as unknown and fail safe. Needs
     roles/monitoring.viewer on the backend's service account.
     """

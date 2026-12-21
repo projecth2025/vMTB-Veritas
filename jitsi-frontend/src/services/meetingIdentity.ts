@@ -24,13 +24,15 @@ import { debugLog } from '../utils/sanitization'
  * box (or, for bind, an unverified speaker label), never a broken meeting.
  */
 
-const FUNCTION_NAME = 'meeting_participant_identity'
+/** The one Edge Function every call in this file (and meetingAnalytics) makes. */
+export const FUNCTION_NAME = 'meeting_participant_identity'
 
 /**
- * Cap the identity round trip. redeem is on the critical path to the prejoin
- * screen, so it must not be able to hang the page open.
+ * Cap the round trip. redeem is on the critical path to the prejoin
+ * screen, so it must not be able to hang the page open; the session calls
+ * share it so a slow endpoint can never wedge a heartbeat either.
  */
-const REQUEST_TIMEOUT_MS = 5000
+export const REQUEST_TIMEOUT_MS = 5000
 
 export interface VerifiedIdentity {
   displayName: string | null
@@ -62,11 +64,12 @@ function readString(value: unknown): string | null {
 // -----------------------------------------------------------------------------
 // Keeping the ticket out of the visible URL
 // -----------------------------------------------------------------------------
-// The ticket stays redeemable for two hours, and while it sits in the address
-// bar it is readable by anyone watching a screen share, in a screenshot, or over
-// a shoulder in a clinic. So it is scrubbed out of the URL as soon as it has
-// been redeemed. It lives on in a ref and in sessionStorage, keyed by room, so
-// that a mid-meeting refresh (which reloads the URL from scratch) can still bind
+// The ticket is minted for two hours and stays redeemable while the meeting
+// heartbeats keep refreshing it. While it sits in the address bar it is readable
+// by anyone watching a screen share, in a screenshot, or over a shoulder in a
+// clinic, so it is scrubbed out of the URL as soon as it has been redeemed. It
+// lives on in a ref and in sessionStorage, keyed by room, so that a mid-meeting
+// refresh (which reloads the URL from scratch) can still bind
 // and the speaker stays attributed. sessionStorage is per-tab and dies with the
 // tab, so this does not extend the window during which the ticket is useful.
 
