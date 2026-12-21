@@ -5,6 +5,7 @@ from typing import Any, Optional
 import boto3
 
 import s3_keys
+import auth_helper
 
 s3 = boto3.client("s3")
 
@@ -23,19 +24,22 @@ URL_EXPIRATION = 900  # 15 minutes — same convention as VMTB-GET-REPORTS
 
 def lambda_handler(event, context):
     try:
+        headers = event.get("headers") or {}
+        user_id, error = auth_helper.authenticate(headers)
+        if error:
+            return response(error, {"error": "Authentication required."})
+
         params = event.get("queryStringParameters") or {}
         request_id = params.get("request_id")
         document_name = params.get("document_name")
-        # Optional auth placeholder — reads Authorization header but never rejects.
-        # Full JWT validation will be added in a future PR.
-        auth_header = event.get("headers", {}).get("authorization", "")
-        if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header[len("Bearer "):]
-            # Token format check only; no rejection for missing/invalid tokens yet.
-            _ = bool(token)
-
         if not request_id or not document_name:
             return response(400, {"error": "request_id and document_name are required"})
+        if not auth_helper.valid_uuid(request_id):
+            return response(400, {"error": "Invalid request_id"})
+
+        case_id = auth_helper.case_id_for_request(request_id)
+        if not case_id or not auth_helper.is_case_owner(user_id, case_id):
+            return response(403, {"error": "No access to this case."})
 
         item_name = s3_keys.item_name(document_name)
         prefix = s3_keys.originals_item_prefix(request_id, item_name)

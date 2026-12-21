@@ -1,22 +1,36 @@
 import json
 import os
+
 import boto3
 
 import s3_keys
+import auth_helper
 
 s3 = boto3.client("s3")
 
 BUCKET_NAME = os.environ["BUCKET_NAME"]
 
+
 def lambda_handler(event, context):
     try:
-        body = json.loads(event.get("body", "{}"))
+        headers = event.get("headers") or {}
+        user_id, error = auth_helper.authenticate(headers)
+        if error:
+            return response(error, {"error": "Authentication required."})
 
+        body = event.get("body")
+        body = json.loads(body) if body else {}
         request_id = body.get("request_id")
         files = body.get("delete_files", [])
 
         if not request_id or not isinstance(files, list) or not files:
-            return response(400, "Invalid request body")
+            return response(400, {"error": "Invalid request body"})
+        if not auth_helper.valid_uuid(request_id):
+            return response(400, {"error": "Invalid request_id"})
+
+        case_id = auth_helper.case_id_for_request(request_id)
+        if not case_id or not auth_helper.is_case_owner(user_id, case_id):
+            return response(403, {"error": "No access to this case."})
 
         renamed = []
 
