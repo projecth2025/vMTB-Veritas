@@ -10,6 +10,7 @@ from supabase import create_client, Client
 
 import redaction_core
 import s3_keys
+import pii_prompt
 from s3_keys import ANONYMIZED_PREFIX, extract_page_number
 
 # =========================
@@ -322,29 +323,10 @@ def call_llm(entities, max_retries=2):
     if not entities:
         return []
     
+    # Marker stripping + the per-call random delimiter id live in
+    # pii_prompt.build_pii_prompt (issue #96 / PR #105 review round).
     numbered_text = "\n".join(f"{e['id']}. {e['text']}" for e in entities)
-
-    prompt = f"""You are a medical document privacy classifier.
-
-Below is OCR text extracted from a single page. Each line has a number.
-
-Rules:
-- Identify ONLY PII (names, IDs, doctor names, hospitals, addresses, phone, email, URLs)
-- DO NOT mark clinical information as PII (age, gender, diseases, medications, symptoms, treatments, test results, dates)
-
-Return ONLY valid JSON array. No explanations.
-
-Format:
-[
-  {{"id": 1, "pii_type": "FULL"}},
-  {{"id": 2, "pii_type": "PARTIAL", "substrings": ["exact text"]}}
-]
-
-If no PII found, return: []
-
-Text:
-{numbered_text}
-"""
+    prompt = pii_prompt.build_pii_prompt(numbered_text)
 
     for attempt in range(max_retries):
         try:
@@ -375,7 +357,7 @@ Text:
                     log(f"    WARNING: LLM returned non-list (attempt {attempt + 1})")
                     if attempt < max_retries - 1:
                         continue
-                    return []
+                    return pii_prompt.force_full_for_stripped(entities, [])
                 
                 # Validate each item
                 validated = []
@@ -383,7 +365,7 @@ Text:
                     if isinstance(item, dict) and "id" in item and "pii_type" in item:
                         validated.append(item)
                 
-                return validated
+                return pii_prompt.force_full_for_stripped(entities, validated)
                 
             except json.JSONDecodeError as e:
                 log(f"    JSON parse error (attempt {attempt + 1}): {str(e)}")
@@ -396,7 +378,7 @@ Text:
                         result = json.loads(fixed_text)
                         if isinstance(result, list):
                             log(f"    Successfully fixed JSON!")
-                            return result
+                            return pii_prompt.force_full_for_stripped(entities, result)
                     except:
                         pass
                 
@@ -404,16 +386,16 @@ Text:
                     continue
                 else:
                     log(f"    All parse attempts failed")
-                    return []
+                    return pii_prompt.force_full_for_stripped(entities, [])
         
         except Exception as e:
             log(f"    LLM API error (attempt {attempt + 1}): {str(e)}")
             if attempt < max_retries - 1:
                 continue
             else:
-                return []
+                return pii_prompt.force_full_for_stripped(entities, [])
     
-    return []
+    return pii_prompt.force_full_for_stripped(entities, [])
 
 def fix_json_string(text):
     """Attempt to fix common JSON issues"""
