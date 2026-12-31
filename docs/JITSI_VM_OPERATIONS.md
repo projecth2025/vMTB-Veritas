@@ -296,18 +296,130 @@ both `"muc_meeting_id";` and `"force_async_transcription";`.
 
 ```
 transcription {
-  url-template = "wss://PROXY_PUBLIC_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true"
+  url-template = "ws://127.0.0.1:8095/transcribe?sessionId={{MEETING_ID}}&sendBack=false"
   ping { enabled = true  interval = 10 seconds  timeout = 3 seconds }
 }
 ```
 
-(`PROXY_PUBLIC_URL` = your opus-transcriber-proxy URL — unchanged by this
-migration.)
+The old `wss://PROXY_PUBLIC_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true`
+template is the rollback path to the Cloud Run relay.
 
 **(d)** `/etc/jitsi/meet/meet.vmtb.in-config.js` → add
 `transcription: { enabled: true },`
 
 **(e)** `sudo systemctl restart prosody jicofo nginx` — all three active.
+
+### Part 4b — Install the record-mode relay (issue #107)
+
+The relay (`opus-transcriber-proxy` with `PROVIDER=record`) runs on the Jitsi
+VM and records each speaker's audio as <=60 s WAV pieces, uploading them to
+`gs://vmtb-meeting-audio` and starting the `meeting-transcribe-job` Cloud Run
+job when the meeting ends.
+
+1. **Service account.** Create `vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com`
+   with only these roles:
+   - `roles/storage.objectCreator` on `vmtb-meeting-audio`;
+   - `roles/run.jobsExecutorWithOverrides` on `meeting-transcribe-job`;
+   - `roles/logging.logWriter` and `roles/monitoring.metricWriter`.
+
+   Before switching, check the VM's current account and keep any other role
+   the VM still needs:
+
+   ```bash
+   gcloud compute instances describe jitsi-vm --zone asia-south1-c --project vmtb-new \
+     --format='value(serviceAccounts[].email)'
+   gcloud iam service-accounts create vmtb-meeting-relay --project vmtb-new \
+     --display-name="vMTB meeting relay (record mode)"
+   gcloud run jobs add-iam-policy-binding meeting-transcribe-job \
+     --project vmtb-new --region asia-southeast1 \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/run.jobsExecutorWithOverrides
+   gcloud projects add-iam-policy-binding vmtb-new \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/logging.logWriter
+   gcloud projects add-iam-policy-binding vmtb-new \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/monitoring.metricWriter
+   ```
+
+   With the VM stopped, attach it (then start the VM):
+
+   ```bash
+   gcloud compute instances set-service-account jitsi-vm --zone asia-south1-c \
+     --project vmtb-new \
+     --service-account vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --scopes cloud-platform
+   ```
+
+2. **Install Node.js 20 LTS**, the relay user and directories, then build the
+   relay into `/opt/vmtb-relay`:
+
+   ```bash
+   sudo useradd --system --create-home --shell /usr/sbin/nologin vmtb-relay
+   sudo mkdir -p /opt/vmtb-relay /var/lib/vmtb-relay/spool
+   # Copy the opus-transcriber-proxy source tree to /opt/vmtb-relay first.
+   cd /opt/vmtb-relay
+   sudo npm ci && sudo npm run build
+   sudo chown -R vmtb-relay:vmtb-relay /opt/vmtb-relay /var/lib/vmtb-relay
+   ```
+
+3. **`/etc/vmtb-relay.env`** (no secrets):
+
+   ```
+   PROVIDER=record
+   HOST=127.0.0.1
+   PORT=8095
+   PERSISTENCE=none
+   STT_WARM_INTERVAL_MS=0
+   AUDIO_BUCKET=vmtb-meeting-audio
+   AUDIO_SPOOL_DIR=/var/lib/vmtb-relay/spool
+   TRANSCRIBE_JOB=projects/vmtb-new/locations/asia-southeast1/jobs/meeting-transcribe-job
+   ```
+
+4. **systemd unit `/etc/systemd/system/vmtb-relay.service`**:
+
+   ```ini
+   [Unit]
+   Description=vMTB meeting audio relay (record mode)
+   After=network.target
+   Before=jicofo.service jitsi-videobridge2.service
+   Wants=network.target
+
+   [Service]
+   Type=simple
+   User=vmtb-relay
+   Group=vmtb-relay
+   WorkingDirectory=/opt/vmtb-relay
+   EnvironmentFile=/etc/vmtb-relay.env
+   ExecStart=/usr/bin/node /opt/vmtb-relay/dist/index.js
+   Restart=always
+   RestartSec=2
+   TimeoutStopSec=60
+   NoNewPrivileges=true
+   PrivateTmp=true
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now vmtb-relay
+   sudo systemctl status vmtb-relay
+   ```
+
+   The relay listens on `127.0.0.1:8095` (JVB's HTTP API already uses 8080).
+   On shutdown it closes its open pieces and uploads them within the service
+   stop timeout.
+
+5. **Jicofo** uses the `ws://127.0.0.1:8095/...&sendBack=false` template from
+   Part 4(c). Leave the Prosody module and `config.js` transcription settings
+   as they are.
+
+6. **Switch-over** also sets `WAKE_TRANSCRIPTION_SERVICES=false` on
+   `jitsi-activation-backend` and deploys `jitsi-frontend` with the prejoin
+   notice. **Rollback:** restore the Cloud Run `url-template` and set
+   `WAKE_TRANSCRIPTION_SERVICES=true`.
 
 ## Part 5 — Point the frontends at the new domain
 

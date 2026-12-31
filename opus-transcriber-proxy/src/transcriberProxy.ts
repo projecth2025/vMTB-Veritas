@@ -23,6 +23,8 @@ export interface TranscriberProxyOptions {
    * trailing audio of the meeting can be committed as a final segment.
    */
   sttDrainTimeoutMs?: number;
+  /** Gap between queued participant connects (default 400 ms; 0 for record mode). */
+  connectStaggerMs?: number;
 }
 
 /**
@@ -160,7 +162,7 @@ export class TranscriberProxy extends EventEmitter {
     const isFirstChild = this.startQueueIsIdle;
     this.startQueueIsIdle = false;
     this.startQueue = this.startQueue
-      .then(() => (isFirstChild ? Promise.resolve() : delay(CONNECT_STAGGER_MS)))
+      .then(() => (isFirstChild ? Promise.resolve() : delay(this.options.connectStaggerMs ?? CONNECT_STAGGER_MS)))
       .then(() => connection.start())
       .catch((err) => {
         logger.error(

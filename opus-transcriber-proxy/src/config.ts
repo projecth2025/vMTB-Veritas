@@ -9,7 +9,7 @@ export interface Config {
   logLevel: string;
 
   // STT backend selection
-  provider: 'self-hosted' | 'dummy';
+  provider: 'self-hosted' | 'dummy' | 'record';
   sttWsUrl: string; // WhisperLive-compatible WebSocket URL for the self-hosted provider
   sttSampleRate: number; // PCM sample rate forwarded to the STT backend (Hz)
   sttChunkMs: number; // accumulate this many ms of PCM before forwarding to STT
@@ -21,6 +21,11 @@ export interface Config {
    * 0 disables the warmer (local dev / dummy provider).
    */
   sttWarmIntervalMs: number;
+
+  // Record mode (PROVIDER=record): per-speaker WAV pieces -> GCS -> batch job
+  audioBucket: string;
+  audioSpoolDir: string;
+  transcribeJob: string;
 
   // Supabase persistence
   persistence: 'supabase' | 'none';
@@ -63,11 +68,13 @@ function optionalInt(key: string, fallback: number): number {
 
 export function loadConfig(): Config {
   const provider = (env('PROVIDER') ?? 'self-hosted') as Config['provider'];
-  if (provider !== 'self-hosted' && provider !== 'dummy') {
-    throw new Error(`Invalid PROVIDER "${provider}". Expected "self-hosted" or "dummy".`);
+  if (provider !== 'self-hosted' && provider !== 'dummy' && provider !== 'record') {
+    throw new Error(
+      `Invalid PROVIDER "${provider}". Expected "self-hosted", "dummy", or "record".`,
+    );
   }
 
-  const persistence = (env('PERSISTENCE') ?? 'supabase') as Config['persistence'];
+  const persistence = (env('PERSISTENCE') ?? (provider === 'record' ? 'none' : 'supabase')) as Config['persistence'];
   if (persistence !== 'supabase' && persistence !== 'none') {
     throw new Error(`Invalid PERSISTENCE "${persistence}". Expected "supabase" or "none".`);
   }
@@ -83,7 +90,13 @@ export function loadConfig(): Config {
     sttUseIdToken: env('STT_USE_ID_TOKEN') === 'true',
     sttDrainTimeoutMs: optionalInt('STT_DRAIN_TIMEOUT_MS', 10_000),
     // optionalInt rejects 0, so parse warmth separately (0 = off).
-    sttWarmIntervalMs: Number.parseInt(env('STT_WARM_INTERVAL_MS') ?? '120000', 10) || 0,
+    sttWarmIntervalMs:
+      provider === 'record'
+        ? 0
+        : Number.parseInt(env('STT_WARM_INTERVAL_MS') ?? '120000', 10) || 0,
+    audioBucket: env('AUDIO_BUCKET') ?? '',
+    audioSpoolDir: env('AUDIO_SPOOL_DIR') ?? '/var/lib/vmtb-relay/spool',
+    transcribeJob: env('TRANSCRIBE_JOB') ?? '',
     persistence,
     supabaseUrl: env('SUPABASE_URL') ?? '',
     supabaseServiceRoleKey: env('SUPABASE_SERVICE_ROLE_KEY') ?? '',
@@ -98,6 +111,9 @@ export function loadConfig(): Config {
     throw new Error(
       'PROVIDER=self-hosted requires STT_WS_URL (the WebSocket URL of the self-hosted STT service).',
     );
+  }
+  if (provider === 'record' && (!config.audioBucket || !config.transcribeJob)) {
+    throw new Error('PROVIDER=record requires AUDIO_BUCKET and TRANSCRIBE_JOB.');
   }
   if (persistence === 'supabase' && (!config.supabaseUrl || !config.supabaseServiceRoleKey)) {
     throw new Error(

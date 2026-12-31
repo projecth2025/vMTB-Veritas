@@ -20,6 +20,7 @@ export default function MeetingPage() {
   const [error, setError] = useState<string>('')
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [components, setComponents] = useState<Record<string, ComponentState>>({})
+  const [hasJoinedConference, setHasJoinedConference] = useState(false)
 
   // Refs for preventing double initialization and cleanup
   const isInitializedRef = useRef(false)
@@ -139,6 +140,7 @@ export default function MeetingPage() {
       // another MTB), so analytics runs to completion before we bind.
       api.addEventListener('videoConferenceJoined', async (event: { roomName: string; id: string; displayName?: string }) => {
         debugLog('[JITSI] Event: videoConferenceJoined', event)
+        setHasJoinedConference(true)
         // Local user has joined - this triggers meeting session creation
         await meetingAnalytics.onLocalParticipantJoined(event.id)
 
@@ -451,12 +453,10 @@ export default function MeetingPage() {
     return <ThankYouPage />
   }
 
-  // READY state: Render the Jitsi container
+  // READY state: Render the prejoin notice above the Jitsi frame until joined.
   return (
-    <div 
-      ref={jitsiContainerRef}
-      id="jitsi-container" 
-      style={{ 
+    <div
+      style={{
         position: 'fixed',
         top: 0,
         left: 0,
@@ -464,12 +464,44 @@ export default function MeetingPage() {
         bottom: 0,
         width: '100%',
         height: '100%',
-        margin: 0,
-        padding: 0,
+        display: 'flex',
+        flexDirection: 'column',
         backgroundColor: '#000',
         zIndex: 9999,
-        overflow: 'hidden'
-      }} 
-    />
+        overflow: 'hidden',
+      }}
+    >
+      {!hasJoinedConference && (
+        <div
+          role="status"
+          style={{
+            flexShrink: 0,
+            backgroundColor: '#0f172a',
+            color: '#f8fafc',
+            borderBottom: '1px solid #1e293b',
+            padding: '10px 16px',
+            textAlign: 'center',
+            fontSize: '0.9rem',
+            lineHeight: 1.45,
+          }}
+        >
+          This meeting is transcribed to prepare the minutes. The audio is stored securely and deleted automatically after 7 days.
+        </div>
+      )}
+      <div
+        ref={jitsiContainerRef}
+        id="jitsi-container"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          width: '100%',
+          height: '100%',
+          margin: 0,
+          padding: 0,
+          backgroundColor: '#000',
+          overflow: 'hidden',
+        }}
+      />
+    </div>
   )
 }

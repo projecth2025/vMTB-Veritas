@@ -5,6 +5,8 @@ import { TranscriberProxy, type TranscriberProxyOptions } from './transcriberPro
 import { createSTTProvider } from './stt/factory.js';
 import { SttWarmer, httpOriginFromWsUrl } from './sttWarmer.js';
 import { isValidSessionId } from './protocol.js';
+import { RECORD_NAME_PATTERN } from './stt/recorder.js';
+import type { AudioUploader } from './audioUploader.js';
 import type { Config } from './config.js';
 import type { TranscriptEvent } from './stt/types.js';
 import type { ProviderName } from './stt/factory.js';
@@ -19,6 +21,8 @@ export interface ServerDeps {
    * the STT drain, and handlers here should persist/publish idempotently.
    */
   onSessionClosed: (sessionId: string) => void | Promise<void>;
+  /** Required for PROVIDER=record: receives closed WAV pieces. */
+  audioUploader?: AudioUploader;
 }
 
 export interface ServerStats {
@@ -115,6 +119,16 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
       socket.destroy();
       return;
     }
+    const requestedProvider = parsed.searchParams.get('provider') ?? config.provider;
+    if (
+      (config.provider === 'record' || requestedProvider === 'record') &&
+      !RECORD_NAME_PATTERN.test(sessionId)
+    ) {
+      logger.warn({ sessionId }, 'ws: rejecting record session with unsafe id');
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\nInvalid sessionId for record mode');
+      socket.destroy();
+      return;
+    }
 
     // Verify shared secret token (from Authorization header or query param)
     const authHeader = request.headers.authorization;
@@ -157,10 +171,15 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
         sampleRate: config.sttSampleRate,
         chunkMs: config.sttChunkMs,
         sttDrainTimeoutMs: config.sttDrainTimeoutMs,
+        connectStaggerMs: providerName === 'record' ? 0 : undefined,
         sttFactory: (tag) =>
           createSTTProvider(providerName, {
             sttWsUrl: config.sttWsUrl,
             sttUseIdToken: config.sttUseIdToken,
+            meetingId: sessionId,
+            tag,
+            audioSpoolDir: config.audioSpoolDir,
+            audioUploader: deps.audioUploader,
           }),
       };
 
@@ -203,7 +222,10 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
     // Drain sessions (end-of-stream handshake) but never block shutdown
     // longer than the force-resolve window below.
     const sessionDrains = [...sessions.values()].map((session) => session.close());
-    void Promise.allSettled(sessionDrains);
+    await Promise.race([
+      Promise.allSettled(sessionDrains),
+      new Promise((resolve) => setTimeout(resolve, 10_000).unref()),
+    ]);
     return new Promise((resolve) => {
       wss.close(() => {
         server.close(() => resolve());

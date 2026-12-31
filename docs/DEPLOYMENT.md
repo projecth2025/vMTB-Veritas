@@ -620,7 +620,7 @@ jicofo {
   // ... existing config stays ...
 
   transcription {
-    url-template = "wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true"
+    url-template = "ws://127.0.0.1:8095/transcribe?sessionId={{MEETING_ID}}&sendBack=false"
     ping {
       enabled = true
       interval = 10 seconds
@@ -629,6 +629,13 @@ jicofo {
   }
 }
 ```
+
+> **Issue #107 (active):** this template points at the record-mode relay on
+> the VM itself, not the Cloud Run proxy. Install the relay as documented in
+> `docs/JITSI_VM_OPERATIONS.md` Part 4 and provision the bucket/job with
+> `docs/MEETING_TRANSCRIPTION_PIPELINE.md`. The old
+> `wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true`
+> template is the rollback path (set `WAKE_TRANSCRIPTION_SERVICES=true` again).
 
 **(d) Enable the toggle in the client**
 

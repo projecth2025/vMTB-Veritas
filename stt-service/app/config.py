@@ -38,5 +38,14 @@ class Settings:
         self.device = os.environ.get("STT_DEVICE", "auto")  # auto | cpu | cuda
         self.compute_type = os.environ.get("STT_COMPUTE_TYPE", "auto")  # auto | float16 | int8 | float32
 
+        # Batch transcription job (python -m app.batch)
+        self.audio_bucket = os.environ.get("AUDIO_BUCKET", "")
+        self.gcp_project_id = os.environ.get("GCP_PROJECT_ID", "")
+        self.pubsub_topic = os.environ.get("PUBSUB_TOPIC", "meeting-transcripts")
+        self.supabase_url = os.environ.get("SUPABASE_URL", "")
+        self.supabase_service_role_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+        self.batch_beam_size = int(os.environ.get("STT_BATCH_BEAM_SIZE", "5"))
+        self.batch_size = int(os.environ.get("STT_BATCH_SIZE", "8"))
+
 
 settings = Settings()

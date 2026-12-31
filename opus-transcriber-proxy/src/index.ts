@@ -4,6 +4,8 @@ import logger from './logger.js';
 import { createServer } from './server.js';
 import { SupabaseStore } from './store/supabase.js';
 import { PubSubPublisher } from './store/pubsub.js';
+import { AudioUploader } from './audioUploader.js';
+import { JobTrigger } from './jobTrigger.js';
 import type { TranscriptEvent } from './stt/types.js';
 
 const config = loadConfig();
@@ -12,12 +14,27 @@ logger.level = config.logLevel;
 
 // Persistence + event publishing. Both are isolated from the real-time path:
 // a failure here is logged, never thrown, so transcription never breaks a meeting.
+const isRecordMode = config.provider === 'record';
 const store =
-  config.persistence === 'supabase'
+  !isRecordMode && config.persistence === 'supabase'
     ? new SupabaseStore(config.supabaseUrl, config.supabaseServiceRoleKey)
     : null;
 
-const publisher = new PubSubPublisher(config.gcpProjectId, config.pubsubTopic);
+const publisher = isRecordMode
+  ? null
+  : new PubSubPublisher(config.gcpProjectId, config.pubsubTopic);
+const audioUploader = isRecordMode
+  ? new AudioUploader(config.audioBucket, config.audioSpoolDir)
+  : null;
+const jobTrigger = isRecordMode ? new JobTrigger(config.transcribeJob) : null;
+if (audioUploader) {
+  void audioUploader.start().catch((err) => {
+    logger.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      'audio uploader: startup spool scan failed',
+    );
+  });
+}
 
 if (config.pubsubEmulatorHost) {
   process.env.PUBSUB_EMULATOR_HOST = config.pubsubEmulatorHost;
@@ -55,6 +72,7 @@ async function drainPendingInserts(): Promise<void> {
 }
 
 const { server, stats, close } = createServer(config, {
+  audioUploader: audioUploader ?? undefined,
   // Only final segments are persisted; the store ignores interim events.
   onTranscription: (event: TranscriptEvent) => {
     if (store && event.isFinal) {
@@ -62,6 +80,24 @@ const { server, stats, close } = createServer(config, {
     }
   },
   onSessionClosed: async (sessionId) => {
+    if (isRecordMode && audioUploader && jobTrigger) {
+      const uploaded = await audioUploader.waitForMeeting(sessionId, 10 * 60_000);
+      if (!uploaded) {
+        logger.warn(
+          { sessionId },
+          'session: audio uploads did not finish within 10 minutes; triggering job anyway',
+        );
+      }
+      try {
+        await jobTrigger.startTranscription(sessionId);
+      } catch (err) {
+        logger.error(
+          { sessionId, err: err instanceof Error ? err.message : String(err) },
+          'session: failed to trigger transcription job',
+        );
+      }
+      return;
+    }
     try {
       if (store) await store.ensureMeeting(sessionId);
     } catch (err) {
@@ -73,7 +109,7 @@ const { server, stats, close } = createServer(config, {
     await drainPendingInserts();
     // Always publish: a missing transcript row is better than a stuck PENDING
     // that never generates an artifact. The worker re-reads after a settle wait.
-    await publisher.publishMeetingCompleted(sessionId, null);
+    await publisher?.publishMeetingCompleted(sessionId, null);
   },
 });
 
@@ -88,6 +124,10 @@ async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, 'shutting down');
   await drainPendingInserts();
   await close();
+  if (audioUploader) {
+    const finished = await audioUploader.waitForAll(45_000);
+    if (!finished) logger.warn('shutdown: some audio uploads are still pending');
+  }
   process.exit(0);
 }
 

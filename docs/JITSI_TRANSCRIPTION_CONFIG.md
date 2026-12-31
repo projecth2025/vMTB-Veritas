@@ -41,7 +41,7 @@ In `jicofo.conf`, inside the top-level `jicofo { ... }` block:
 ```
 jicofo {
   transcription {
-    url-template = "wss://PROXY_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=YOUR_SHARED_SECRET"
+    url-template = "ws://127.0.0.1:8095/transcribe?sessionId={{MEETING_ID}}&sendBack=false"
     ping {
       enabled = true
       interval = 10 seconds
@@ -51,10 +51,22 @@ jicofo {
 }
 ```
 
-**Authentication**: The proxy now requires a shared secret for JVB authentication.
-Set the `JVB_AUTH_SECRET` environment variable on the proxy (Cloud Run) and use
-the same secret in the URL template above. If `JVB_AUTH_SECRET` is empty, no
-authentication is required (for local development only).
+The active configuration (issue #107) points at the relay running on the Jitsi
+VM itself (`PROVIDER=record`); it records audio into WAV pieces and triggers
+the post-meeting batch job. Live captions are removed, hence `sendBack=false`.
+See `docs/JITSI_VM_OPERATIONS.md` Part 4 for installing the relay and
+`docs/MEETING_TRANSCRIPTION_PIPELINE.md` for the full provisioning runbook.
+
+**Legacy/rollback path.** The previous Cloud Run relay used:
+
+```
+url-template = "wss://PROXY_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=YOUR_SHARED_SECRET"
+```
+
+with `JVB_AUTH_SECRET` set on the Cloud Run proxy. Switching back to that
+template and setting `WAKE_TRANSCRIPTION_SERVICES=true` restores live mode.
+If `JVB_AUTH_SECRET` is empty, no authentication is required (for local
+development only).
 
 - `{{MEETING_ID}}` is the Jitsi conference meeting id. This is the value the
   proxy stores as `meeting_id` in Supabase. It is **not** `meeting_sessions.id`
@@ -80,10 +92,16 @@ meeting UI. Transcripts appear as captions when `sendBack=true` is set.
 
 ## 4. Meeting-end signal
 
-The proxy treats the JVB WebSocket closing as "meeting ended". It then:
-- ensures the `meeting_transcripts` row exists (PENDING), and
-- publishes `{"event":"meeting.completed","meeting_id":...,"mtb_id":null}` to
-  Pub/Sub, which triggers `transcript-worker`.
+The proxy treats the JVB WebSocket closing as "meeting ended".
+
+- **Record mode (active):** the relay closes each speaker's open piece, waits
+  up to 10 minutes for all pieces to upload to `vmtb-meeting-audio`, then
+  starts the `meeting-transcribe-job` Cloud Run job with `MEETING_ID`. The job
+  creates the PENDING row, transcribes, replaces segments, and publishes
+  `meeting.completed` to Pub/Sub, which triggers `transcript-worker`.
+- **Legacy live mode (rollback):** the Cloud Run proxy ensures the
+  `meeting_transcripts` row exists (PENDING) and directly publishes
+  `{"event":"meeting.completed","meeting_id":...,"mtb_id":null}`.
 
 No change is required on the JVB side for the end-of-meeting path.
 
@@ -109,11 +127,11 @@ name*, not the conference id. To populate `mtb_id` later, pick one of:
 Jitsi Meet UI: user enables transcription
   └─ config.js transcription.enabled=true
 Prosody: room metadata transcription.enabled=true
-Jicofo: ws://PROXY_URL/transcribe?sessionId=<conf-id>&sendBack=true
+Jicofo: ws://127.0.0.1:8095/transcribe?sessionId=<conf-id>&sendBack=false
 JVB:    ws session open -> ping / start(tag) / media(tag, base64 opus)
-Proxy:  decodes, streams PCM16 to stt-service, stores FINAL segments
-        (meeting_transcript_segments), echoes transcription-result back
-JVB:    session close -> proxy publishes meeting.completed
+Proxy:  decodes, records <=60 s WAV pieces per speaker, uploads to GCS
+JVB:    session close -> relay waits for uploads -> starts meeting-transcribe-job
+Job:    batch transcribes pieces -> replaces segments -> publishes meeting.completed
 Worker: claims -> GCS artifacts -> LLM MoM -> COMPLETED
 ```
 

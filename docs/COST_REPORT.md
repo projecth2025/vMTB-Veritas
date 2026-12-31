@@ -283,6 +283,27 @@ Three things to be aware of beyond the raw numbers:
 
 ---
 
+
+### Issue #107 batch transcription (record during meeting, transcribe after)
+
+The active pipeline records audio on the existing `jitsi-vm` (no extra GPU
+during the meeting) and transcribes once after the meeting with a single L4
+Cloud Run job. The GPU cost depends on the amount of speech, not on the number
+of participants or the meeting length. Approximate cost per meeting, including
+the job's start/scale-down overhead (to be confirmed by the benchmark):
+
+| Meeting | Today (live streaming) | After issue #107 (10×–30× speed) |
+|---|---|---|
+| 1 hour, 1 speaker | about ₹150 to ₹285 | about ₹8 to ₹14 |
+| 1 hour, 2 speakers | about ₹285 to ₹420 | about ₹8 to ₹14 |
+| 3 hours, 3 speakers | about ₹1,000 to ₹1,100 | about ₹13 to ₹31 |
+| 3 hours, 10 speakers | about ₹1,100, 7 speakers not transcribed | about ₹13 to ₹31, everyone transcribed |
+
+Minutes, storage and moving audio from Mumbai to Singapore add about ₹2 to ₹3
+per meeting. The relay runs on the VM already paid for, so it adds no extra
+compute cost. Meeting audio is stored for 7 days and then deleted by the
+bucket lifecycle rule.
+
 ## 5. Other parameters cost depends on
 
 ### Document pipeline
@@ -391,7 +412,7 @@ The 8 December report put this month at ₹9,350 without GST. The increase comes
 
 ## Cost blow-ups to watch
 
-1. **An idle GPU.** `stt-service` at **₹115.8/hr is the most expensive object in the system: ₹2,778 a day, about ₹83,400 a month, if an instance is left running.** Anything that pins `min-instances` above zero will burn that. The code is deliberately written so no component writes scaling config; keep it that way. Note the earlier figure of "₹700 a day" in this report was arithmetic error: ₹97/hr × 24 is ₹2,328, and at the correct Singapore rate it is ₹2,778.
+1. **An idle GPU.** `stt-service` at **₹115.8/hr is the most expensive object in the system: ₹2,778 a day, about ₹83,400 a month, if an instance is left running.** Anything that pins `min-instances` above zero will burn that. The code is deliberately written so no component writes scaling config; keep it that way. Note the earlier figure of "₹700 a day" in this report was arithmetic error: ₹97/hr × 24 is about ₹2,330/day, and at the correct Singapore rate it is ₹2,778/day.
 2. **Abandoned meetings.** The reapers eventually stop everything, but "eventually" is 10 minutes plus up to a 30-minute scheduler tick for the VM, and the GPU bills ₹115.8/hr that whole time. The measured 6.5 minute idle tail after every meeting is unavoidable at today's settings.
 3. **Repeated saves and retries.** No cap: every save and every retry re-runs extract plus summarise and re-reads the whole case.
 4. **Video on in large meetings.** Egress is the only line that grows with the square of participants.

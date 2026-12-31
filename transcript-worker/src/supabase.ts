@@ -77,13 +77,25 @@ export class SupabaseStore {
   }
 
   async fetchSegments(meetingId: string): Promise<SegmentRow[]> {
-    const { data, error } = await this.client
-      .from('meeting_transcript_segments')
-      .select('*')
-      .eq('meeting_id', meetingId)
-      .order('start_time', { ascending: true });
-    if (error) throw new Error(`fetch segments: ${error.message}`);
-    return (data ?? []) as SegmentRow[];
+    // PostgREST caps a single response at 1,000 rows. Long meetings exceed
+    // that, so page through until a short page arrives instead of silently
+    // dropping everything after line 1,000 from the transcript and minutes.
+    const pageSize = 1000;
+    const rows: SegmentRow[] = [];
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await this.client
+        .from('meeting_transcript_segments')
+        .select('*')
+        .eq('meeting_id', meetingId)
+        .order('start_time', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + pageSize - 1);
+      if (error) throw new Error(`fetch segments: ${error.message}`);
+      const page = (data ?? []) as SegmentRow[];
+      rows.push(...page);
+      if (page.length < pageSize) break;
+    }
+    return rows;
   }
 
   async complete(

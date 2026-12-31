@@ -74,12 +74,12 @@ Four Supabase Edge Functions (Deno), all server-side only — the browser never 
 
 ### Meeting transcription pipeline
 
-Flow: Jitsi JVB → per-participant Opus audio → `opus-transcriber-proxy` (Opus→PCM16 @16kHz) → `stt-service` (faster-whisper, streaming "committed-prefix" finalization) → final segments written to Supabase → on session close, `meeting.completed` published to Pub/Sub → `transcript-worker` claims the meeting, assembles the ordered transcript, uploads to GCS, generates Minutes-of-Meeting via Gemini Flash-Lite, marks `COMPLETED`.
+Flow (issue #107 record mode): Jitsi JVB → per-participant Opus audio → `opus-transcriber-proxy` relay on the Jitsi VM (`PROVIDER=record`, ws://127.0.0.1:8095) decodes Opus→PCM16 @16kHz into <=60 s WAV pieces per speaker → uploaded to private `vmtb-meeting-audio` (Mumbai, 7-day lifecycle) → on session close the relay starts the `meeting-transcribe-job` Cloud Run job (1× L4, `stt-service/app/batch.py`) → batch faster-whisper replaces the meeting's segments → publishes `meeting.completed` → `transcript-worker` claims the meeting, reads segments in pages, uploads to GCS, generates Minutes-of-Meeting via Gemini Flash-Lite, marks `COMPLETED`. Live captions are removed and the prejoin screen shows the 7-day audio-retention notice. The old streaming path (`stt-service` + Cloud Run `opus-transcriber-proxy`) stays deployed as the rollback; no DB migration is needed.
 
 - `meeting_id` in `meeting_transcripts`/`meeting_transcript_segments` is the JVB transcription session id — **not** `meeting_sessions.id` or `mtb_id` (`mtb_id` is NULL in the MVP).
 - Schema: `main/supabase/migrations/20260820_meeting_transcripts.sql`.
 - `opus-transcriber-proxy` swallows STT/Supabase/Pub-Sub errors by design — transcription failures must never break a live meeting.
-- Deployment (Cloud Run/Pub-Sub/GCS) and JVB-side config **are** applied in production for the 4 backend services — see `docs/CLOUD_INVENTORY.md`. The Mumbai GPU-region runbook (`docs/GPU_ACCESS_MUMBAI.md`) has **not** been executed; STT/proxy remain in `asia-southeast1` (Singapore).
+- Deployment (Cloud Run/Pub-Sub/GCS) and JVB-side config **are** applied in production for the 4 backend services — see `docs/CLOUD_INVENTORY.md`. Issue #107 adds the `vmtb-meeting-audio` bucket, `meeting-transcribe-job` and the on-VM relay; provisioning/deployment/rollback steps are in `docs/MEETING_TRANSCRIPTION_PIPELINE.md` and `docs/JITSI_VM_OPERATIONS.md` Part 4. The Mumbai GPU-region runbook (`docs/GPU_ACCESS_MUMBAI.md`) has **not** been executed; the GPU job remains in `asia-southeast1` (Singapore).
 
 **Full data flow, status-machine RPCs, per-service env vars: `docs/MEETING_TRANSCRIPTION_PIPELINE.md`. VM operations/custom domain: `docs/JITSI_VM_OPERATIONS.md`. Prosody/Jicofo wiring: `docs/JITSI_TRANSCRIPTION_CONFIG.md`.**
 
@@ -98,7 +98,8 @@ The legacy voice-dictation pipeline — `main/src/services/voiceTranscriptionSer
 | AWS | Bedrock (Qwen3-VL + Qwen3-235B text) | The actual OCR-to-structured-data and summarization model calls |
 | GCP (`vmtb-new` project) | Compute Engine | `jitsi-vm` — JVB/Prosody/Jicofo, started/stopped on demand |
 | GCP (`vmtb-new` project) | Cloud Run (services, `asia-southeast1`) | `jitsi-activation-backend`, `opus-transcriber-proxy`, `transcript-worker` |
-| GCP (`vmtb-new` project) | Cloud Run GPU | `stt-service` (faster-whisper streaming), scale-to-zero |
+| GCP (`vmtb-new` project) | Cloud Run GPU | `stt-service` (faster-whisper streaming, now rollback-only) + `meeting-transcribe-job` (post-meeting batch GPU job) |
+| GCP (`vmtb-new` project) | GCS (`vmtb-meeting-audio`, asia-south1) | Private meeting audio pieces for record-mode transcription; lifecycle deletes after 7 days |
 | GCP (`vmtb-new` project) | Pub/Sub topic `meeting-transcripts` + GCS bucket `vmtb-transcripts` | `meeting.completed` event fan-out; transcript file storage |
 | GCP (`vmtb-new` project) | Cloud Run service (`trigger-ocr-service`, `asia-south1`) | The OCR trigger the converter calls since 2026-12-07; launches the PaddleOCR job — one GPU pass per document batch, the anonymization pipeline's OCR step |
 | GCP (`vmtb` project — old) | Cloud Run service `trigger-ocr-service` (`asia-south1`) + Job `paddle-ocr-job` (GPU, `us-east4`) | The previous OCR trigger and job; the converter stopped calling this trigger on 2026-12-07 |
