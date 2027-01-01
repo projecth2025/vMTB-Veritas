@@ -612,8 +612,14 @@ Component "conference.<VM_IP>" "muc"
 
 **(c) Point Jicofo at the proxy**
 
-Edit `/etc/jicofo/jicofo.conf` — add a `transcription` block inside the
-top-level `jicofo { ... }` section:
+Back up `/etc/jitsi/jicofo/jicofo.conf` first:
+
+```bash
+sudo cp /etc/jitsi/jicofo/jicofo.conf /etc/jitsi/jicofo/jicofo.conf.pre-107
+```
+
+Then edit `/etc/jitsi/jicofo/jicofo.conf` and add a `transcription` block
+inside the top-level `jicofo { ... }` section:
 
 ```
 jicofo {
@@ -630,12 +636,14 @@ jicofo {
 }
 ```
 
-> **Issue #107 (active):** this template points at the record-mode relay on
+> **Issue #107 (target):** this template points at the record-mode relay on
 > the VM itself, not the Cloud Run proxy. Install the relay as documented in
 > `docs/JITSI_VM_OPERATIONS.md` Part 4 and provision the bucket/job with
-> `docs/MEETING_TRANSCRIPTION_PIPELINE.md`. The old
-> `wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true`
-> template is the rollback path (set `WAKE_TRANSCRIPTION_SERVICES=true` again).
+> `docs/MEETING_TRANSCRIPTION_PIPELINE.md`. Rollback restores
+> `/etc/jitsi/jicofo/jicofo.conf.pre-107` and restarts Jicofo; if the backup
+> is missing, use
+> `wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`.
+> Set `WAKE_TRANSCRIPTION_SERVICES=true` again on rollback.
 
 **(d) Enable the toggle in the client**
 

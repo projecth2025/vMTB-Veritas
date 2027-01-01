@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { Storage } from '@google-cloud/storage';
 import logger from './logger.js';
+import { RECORD_NAME_PATTERN } from './stt/recorder.js';
 
 const RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000];
 const REPEAT_DELAY_MS = 5 * 60_000;
@@ -34,16 +35,26 @@ export class AudioUploader {
     this.storage = storage ?? new Storage();
   }
 
-  /** Upload anything left in the spool from a previous run. */
-  async start(): Promise<void> {
+  /**
+   * Upload anything left in the spool from a previous run. Returns the unique
+   * meeting ids found so the caller can trigger their jobs once uploads finish.
+   */
+  async start(): Promise<string[]> {
     await fs.mkdir(this.spoolDir, { recursive: true });
     const files = await this.walkSpool(this.spoolDir);
+    const meetings = new Set<string>();
     for (const localPath of files) {
       if (!localPath.endsWith('.wav')) continue;
       const relative = path.relative(this.spoolDir, localPath).split(path.sep).join('/');
       const meetingId = relative.split('/')[0] ?? '';
+      if (!RECORD_NAME_PATTERN.test(meetingId)) {
+        logger.warn({ localPath }, 'audio uploader: ignoring spool file outside a valid meeting directory');
+        continue;
+      }
+      meetings.add(meetingId);
       this.enqueue(localPath, meetingId, `meetings/${relative}`);
     }
+    return [...meetings].sort();
   }
 
   /** Hand a closed local WAV file to the uploader. */

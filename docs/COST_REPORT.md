@@ -286,8 +286,8 @@ Three things to be aware of beyond the raw numbers:
 
 ### Issue #107 batch transcription (record during meeting, transcribe after)
 
-The active pipeline records audio on the existing `jitsi-vm` (no extra GPU
-during the meeting) and transcribes once after the meeting with a single L4
+The target pipeline (after switch-over) records audio on the existing
+`jitsi-vm` (no extra GPU during the meeting) and transcribes once after the meeting with a single L4
 Cloud Run job. The GPU cost depends on the amount of speech, not on the number
 of participants or the meeting length. Approximate cost per meeting, including
 the job's start/scale-down overhead (to be confirmed by the benchmark):

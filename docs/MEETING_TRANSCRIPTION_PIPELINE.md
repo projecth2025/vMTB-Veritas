@@ -39,8 +39,9 @@ these services currently run in `asia-southeast1`/Singapore).
 
 ## Record mode and post-meeting batch transcription (issue #107)
 
-The live streaming pipeline below is kept as the rollback path, but the active
-pipeline records audio during the meeting and transcribes after it ends:
+The live streaming pipeline below is kept as the rollback path. After the
+provisioning and switch-over steps in this document, the pipeline records
+audio during the meeting and transcribes after it ends:
 
 ```
 During the meeting — Jitsi VM (asia-south1)
@@ -66,6 +67,14 @@ transcript-worker (only change: paged read)
 - The audio bucket is private, in Mumbai, and its lifecycle rule deletes every
   object after 7 days. Audio is only stored in that bucket (no raw audio is
   kept locally after upload and the spool deletes each file once uploaded).
+- After a session closes, the relay waits for that meeting's uploads, then
+  waits 60 seconds before triggering the job. If a session with the same
+  meeting id reconnects during that window, the trigger is skipped so a
+  mid-meeting JVB reconnect does not transcribe a partial meeting.
+- If the relay restarts with WAV pieces still in its spool, it uploads them on
+  startup and triggers the job for each recovered meeting after the same
+  settle check, so a VM stop between the meeting ending and the job trigger
+  does not lose the meeting.
 
 ### Audio bucket (provision after merge)
 
@@ -193,6 +202,8 @@ it the same bucket-read access. Budget under ₹50 of GPU time for both models.
    unit `vmtb-relay.service`). It listens on `127.0.0.1:8095` but is not used
    until Jicofo is switched.
 6. **Switch:**
+   - back up Jicofo config first:
+     `sudo cp /etc/jitsi/jicofo/jicofo.conf /etc/jitsi/jicofo/jicofo.conf.pre-107`
    - point Jicofo's `url-template` at
      `ws://127.0.0.1:8095/transcribe?sessionId={{MEETING_ID}}&sendBack=false`
      and restart Jicofo;
@@ -215,7 +226,17 @@ it the same bucket-read access. Budget under ₹50 of GPU time for both models.
 
 **Rollback:**
 
-1. Set Jicofo `url-template` back to the Cloud Run relay (`wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true`)
+1. Restore the Jicofo config from the backup created during switch-over and
+   restart Jicofo:
+
+   ```bash
+   sudo cp /etc/jitsi/jicofo/jicofo.conf.pre-107 /etc/jitsi/jicofo/jicofo.conf
+   sudo systemctl restart jicofo
+   ```
+
+   If the backup is missing, set `url-template` back to the Cloud Run relay
+   with the shared token:
+   `wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`
    and restart Jicofo.
 2. Set `WAKE_TRANSCRIPTION_SERVICES=true` on the activation backend.
 
@@ -245,7 +266,7 @@ Reconciliation is now implemented as a lazy join-on-time-window, in the
    MeetingPage polls `POST /start-jitsi` (existing `jitsi-activation-backend`)
    and joins `meet.vmtb.in/<room>`. JVB begins transcription (see
    `docs/JITSI_TRANSCRIPTION_CONFIG.md` for the JVB-side wiring) and opens
-   `ws://<proxy>/transcribe?sessionId={{MEETING_ID}}&sendBack=true`.
+   `ws://<proxy>/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`.
 
 2. **Real time.** JVB sends `start`/`media` events. The proxy creates one
    OutgoingConnection per participant tag (own Opus decoder + own STT

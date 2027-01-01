@@ -291,8 +291,9 @@ The purge erased these; redo with the **new** filenames:
 `Component "conference.meet.vmtb.in" "muc"` ensure `modules_enabled` contains
 both `"muc_meeting_id";` and `"force_async_transcription";`.
 
-**(c)** Edit `/etc/jitsi/jicofo/jicofo.conf` → inside the top-level
-`jicofo { … }` add:
+**(c)** Back up `/etc/jitsi/jicofo/jicofo.conf` before editing it
+(`sudo cp /etc/jitsi/jicofo/jicofo.conf /etc/jitsi/jicofo/jicofo.conf.pre-107`),
+then edit it and, inside the top-level `jicofo { … }`, add:
 
 ```
 transcription {
@@ -301,8 +302,12 @@ transcription {
 }
 ```
 
-The old `wss://PROXY_PUBLIC_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true`
-template is the rollback path to the Cloud Run relay.
+The old
+`wss://PROXY_PUBLIC_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`
+template is the rollback path to the Cloud Run relay. Rolling back by
+restoring `/etc/jitsi/jicofo/jicofo.conf.pre-107` and restarting Jicofo is
+safer than retyping the template, because the token must match the Cloud Run
+proxy's `JVB_AUTH_SECRET`.
 
 **(d)** `/etc/jitsi/meet/meet.vmtb.in-config.js` → add
 `transcription: { enabled: true },`
@@ -413,12 +418,15 @@ job when the meeting ends.
    stop timeout.
 
 5. **Jicofo** uses the `ws://127.0.0.1:8095/...&sendBack=false` template from
-   Part 4(c). Leave the Prosody module and `config.js` transcription settings
+   Part 4(c). Keep the `/etc/jitsi/jicofo/jicofo.conf.pre-107` backup made in
+   Part 4(c); leave the Prosody module and `config.js` transcription settings
    as they are.
 
 6. **Switch-over** also sets `WAKE_TRANSCRIPTION_SERVICES=false` on
    `jitsi-activation-backend` and deploys `jitsi-frontend` with the prejoin
-   notice. **Rollback:** restore the Cloud Run `url-template` and set
+   notice. **Rollback:** restore
+   `/etc/jitsi/jicofo/jicofo.conf.pre-107` to
+   `/etc/jitsi/jicofo/jicofo.conf`, restart Jicofo, and set
    `WAKE_TRANSCRIPTION_SERVICES=true`.
 
 ## Part 5 — Point the frontends at the new domain

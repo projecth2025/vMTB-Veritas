@@ -36,7 +36,10 @@ Reference: <https://jitsi.github.io/handbook/docs/devops-guide/transcription/>
 
 ## 2. Jicofo — point transcription at the proxy
 
-In `jicofo.conf`, inside the top-level `jicofo { ... }` block:
+Back up `jicofo.conf` before changing it, for example
+`sudo cp /etc/jitsi/jicofo/jicofo.conf /etc/jitsi/jicofo/jicofo.conf.pre-107`.
+Rollback is restoring that file and restarting Jicofo. Then, in
+`jicofo.conf`, inside the top-level `jicofo { ... }` block:
 
 ```
 jicofo {
@@ -51,8 +54,8 @@ jicofo {
 }
 ```
 
-The active configuration (issue #107) points at the relay running on the Jitsi
-VM itself (`PROVIDER=record`); it records audio into WAV pieces and triggers
+The target configuration (issue #107, active after switch-over) points at the
+relay running on the Jitsi VM itself (`PROVIDER=record`); it records audio into WAV pieces and triggers
 the post-meeting batch job. Live captions are removed, hence `sendBack=false`.
 See `docs/JITSI_VM_OPERATIONS.md` Part 4 for installing the relay and
 `docs/MEETING_TRANSCRIPTION_PIPELINE.md` for the full provisioning runbook.
@@ -63,8 +66,10 @@ See `docs/JITSI_VM_OPERATIONS.md` Part 4 for installing the relay and
 url-template = "wss://PROXY_URL/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=YOUR_SHARED_SECRET"
 ```
 
-with `JVB_AUTH_SECRET` set on the Cloud Run proxy. Switching back to that
-template and setting `WAKE_TRANSCRIPTION_SERVICES=true` restores live mode.
+with `JVB_AUTH_SECRET` set on the Cloud Run proxy. Restoring the pre-change
+`jicofo.conf` backup and restarting Jicofo (or switching back to that template
+with the same token) and setting `WAKE_TRANSCRIPTION_SERVICES=true` restores
+live mode.
 If `JVB_AUTH_SECRET` is empty, no authentication is required (for local
 development only).
 
@@ -94,11 +99,16 @@ meeting UI. Transcripts appear as captions when `sendBack=true` is set.
 
 The proxy treats the JVB WebSocket closing as "meeting ended".
 
-- **Record mode (active):** the relay closes each speaker's open piece, waits
-  up to 10 minutes for all pieces to upload to `vmtb-meeting-audio`, then
-  starts the `meeting-transcribe-job` Cloud Run job with `MEETING_ID`. The job
-  creates the PENDING row, transcribes, replaces segments, and publishes
-  `meeting.completed` to Pub/Sub, which triggers `transcript-worker`.
+- **Record mode:** the relay closes each speaker's open piece, waits up to 10
+  minutes for all pieces to upload to `vmtb-meeting-audio`, waits 60 seconds
+  to let any reconnect settle, and skips the job if a session with the same
+  meeting id is open again. Otherwise it starts the `meeting-transcribe-job`
+  Cloud Run job with `MEETING_ID`. The job creates the PENDING row,
+  transcribes, replaces segments, and publishes `meeting.completed` to
+  Pub/Sub, which triggers `transcript-worker`. On relay startup, any pieces
+  left in the local spool are uploaded and their meetings go through the same
+  settle check and job trigger, so a VM stop before the trigger does not lose
+  the meeting.
 - **Legacy live mode (rollback):** the Cloud Run proxy ensures the
   `meeting_transcripts` row exists (PENDING) and directly publishes
   `{"event":"meeting.completed","meeting_id":...,"mtb_id":null}`.

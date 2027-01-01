@@ -51,7 +51,15 @@ function verifySharedSecret(token: string, expectedSecret: string): boolean {
   return result === 0;
 }
 
-export function createServer(config: Config, deps: ServerDeps): { server: http.Server; stats: ServerStats; close: () => Promise<void> } {
+export function createServer(
+  config: Config,
+  deps: ServerDeps,
+): {
+  server: http.Server;
+  stats: ServerStats;
+  close: () => Promise<void>;
+  hasActiveSession: (sessionId: string) => boolean;
+} {
   const sessions = new Map<string, TranscriberProxy>();
   const stats: ServerStats = { activeSessions: 0 };
 
@@ -119,7 +127,16 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
       socket.destroy();
       return;
     }
-    const requestedProvider = parsed.searchParams.get('provider') ?? config.provider;
+    const requestedProvider = (parsed.searchParams.get('provider') ??
+      config.provider) as ProviderName;
+    if (requestedProvider === 'record' && config.provider !== 'record') {
+      logger.warn({ sessionId }, 'ws: rejecting record provider request on non-record relay');
+      socket.write(
+        'HTTP/1.1 400 Bad Request\r\n\r\nProvider "record" requires the relay to run with PROVIDER=record',
+      );
+      socket.destroy();
+      return;
+    }
     if (
       (config.provider === 'record' || requestedProvider === 'record') &&
       !RECORD_NAME_PATTERN.test(sessionId)
@@ -159,10 +176,9 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
     }
 
     const sessionIdStr = sessionId;
-    proceedWithConnection(sessionIdStr);
+    proceedWithConnection(sessionIdStr, requestedProvider);
 
-    function proceedWithConnection(sessionId: string): void {
-    const providerName = (parsed.searchParams.get('provider') ?? config.provider) as ProviderName;
+    function proceedWithConnection(sessionId: string, providerName: ProviderName): void {
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       const proxyOptions: TranscriberProxyOptions = {
@@ -190,7 +206,7 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
       });
 
       session.on('closed', () => {
-        sessions.delete(sessionId);
+        if (sessions.get(sessionId) === session) sessions.delete(sessionId);
         stats.activeSessions = sessions.size;
         syncWarmer();
         // Async: awaits pending segment inserts before publishing
@@ -234,5 +250,10 @@ export function createServer(config: Config, deps: ServerDeps): { server: http.S
     });
   };
 
-  return { server, stats, close };
+  return {
+    server,
+    stats,
+    close,
+    hasActiveSession: (sessionId: string) => sessions.has(sessionId),
+  };
 }
