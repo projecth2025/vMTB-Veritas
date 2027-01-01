@@ -1,5 +1,5 @@
-import { useState, useRef } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useState, useRef, useEffect } from 'react';
+import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { showToast } from '../utils/toast';
 import { sendWhatsAppOTP, verifyWhatsAppOTPForLogin } from '../services/whatsappOtp';
@@ -15,7 +15,36 @@ export function Login() {
   const [phoneNumber, setPhoneNumber] = useState('');
   const [password, setPassword] = useState('');
   const navigate = useNavigate();
+  const location = useLocation();
   const { loginWithPhone, signInWithGoogle } = useAuth();
+  const [scheduledNotice] = useState<string | null>(() => {
+    const fromState = (location.state as { accountDeletionScheduled?: string } | null)
+      ?.accountDeletionScheduled;
+    if (typeof fromState === 'string' && fromState) return fromState;
+    try {
+      return window.sessionStorage.getItem('vmtb.deleteAccount.scheduled');
+    } catch {
+      return null;
+    }
+  });
+
+  // The notice is only for the visit right after scheduling deletion; once
+  // the person signs in (or leaves this page) it is no longer needed.
+  useEffect(() => {
+    return () => {
+      try {
+        window.sessionStorage.removeItem('vmtb.deleteAccount.scheduled');
+      } catch {
+        // ignore storage errors
+      }
+    };
+  }, []);
+
+  const formatDeletionDate = (iso: string) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return 'a later date';
+    return d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+  };
 
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
@@ -182,6 +211,16 @@ export function Login() {
           <p className="text-center text-text-muted mb-8">
             Login to your account
           </p>
+
+          {scheduledNotice && (
+            <div
+              className="mb-6 p-4 rounded-lg bg-info-bg border border-info-border text-info-text text-sm text-center"
+              role="status"
+            >
+              Your account will be permanently deleted on {formatDeletionDate(scheduledNotice)}. Sign
+              in before then to keep it.
+            </div>
+          )}
 
           {/* Google Login Button */}
           <button

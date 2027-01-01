@@ -7,18 +7,31 @@ Three ways in, all wired through `main/src/context/AuthContext.tsx` and
 
 ### Google OAuth
 
-`AuthContext.signInWithGoogle(flow)` → `supabase.auth.signInWithOAuth({provider:
-'google', redirectTo: origin + '/auth/callback' + (signup ? '?flow=signup' :
-'')})` → Supabase-hosted OAuth → redirects back to `AuthCallback.tsx`, which
-branches on the `?flow=signup` query param vs. whether a `profiles` row
-already exists for the Google user id:
-- No profile + login flow → redirect to `/signup` (carrying Google state) to
-  finish onboarding.
-- Profile exists → redirect to `/my-cases`.
+`AuthContext.signInWithGoogle(flow)` (`flow: 'login' | 'signup' |
+'delete-account'`) → `supabase.auth.signInWithOAuth({provider: 'google',
+redirectTo: origin + '/auth/callback' + (flow === 'login' ? '' :
+'?flow=' + flow), ...})` → Supabase-hosted OAuth → redirects back to
+`AuthCallback.tsx`. For `flow = 'delete-account'` the OAuth request also
+carries `prompt=select_account&max_age=0` so Google forces a fresh account
+picker instead of reusing a recent session.
 
-Used by both `Login.tsx` and `Signup.tsx` (`Signup.tsx`'s first step,
-`google-gate`, makes Google OAuth **mandatory** before the rest of the signup
-form).
+`AuthCallback.tsx` branches on `?flow=`:
+- `flow=delete-account` → calls the `delete_account` Edge Function action
+  `verify_google`, stores the returned short-lived proof in
+  `sessionStorage` (`vmtb.deleteAccount.verification`) or records the error
+  (`vmtb.deleteAccount.authError`), and returns to `/delete-account`. See
+  "Account status and deletion" below and `docs/ACCOUNT_DELETION.md`.
+- Non-active account (pending deletion, frozen, erased — checked first via
+  `getAccountStatus()`) → redirect to `/`, where the route guards show the
+  status screen instead of the app (`profiles` RLS hides those rows).
+- Already registered (`profiles.whatsapp_verified` true) → redirect to `/`
+  (`AuthRedirect` sends them to their role's home).
+- No profile, or `whatsapp_verified` false → redirect to `/signup` (carrying
+  Google state) to finish onboarding.
+
+Used by `Login.tsx`, `Signup.tsx` and `DeleteAccount.tsx` (`Signup.tsx`'s
+first step, `google-gate`, makes Google OAuth **mandatory** before the rest of
+the signup form).
 
 **Abandoned Google signup is gated app-wide, not just at this redirect (fixed
 2026-09-25).** Google OAuth issues a real Supabase session (`isAuthenticated
@@ -83,9 +96,14 @@ directly):
   backfill of that sweep is in
   `supabase/migrations/20261202_issue71_otp_purpose_and_cleanup.sql`), so
   expired and already-used codes do not accumulate. `purpose` is one of
-  `login | signup | reset | verify`; an unknown or missing one is stored as
-  NULL rather than rejected, so a client that predates the column still
-  works.
+  `login | signup | reset | verify | delete_account`; an unknown or missing
+  one is stored as NULL rather than rejected, so a client that predates the
+  column still works. `delete_account` (issue #93) is special-cased: it
+  requires the caller's `Authorization: Bearer <supabase access token>` and
+  an active profile with a verified WhatsApp number, ignores/validates any
+  body `phone` against the stored number (a mismatch is 403), forces the
+  destination to the stored number, and returns `{error, code:
+  "no_verified_whatsapp"}` when none is verified.
 - **`verify_whatsapp_otp`** — one endpoint, but **`payload.action` is
   required**: a missing or unknown `action` is a `400`, never a guess. (It
   used to infer the job from which other fields were present — no `action`
@@ -129,25 +147,37 @@ directly):
     from its WhatsApp number (used by phone+password login above).
   - `action: 'reset_verify'` / `action: 'reset_password'` — the
     forgot-password flow's OTP-verify and password-set steps.
+  - `action: 'delete_account_verify'` *(issue #93)* — account-deletion
+    identity check. Requires the caller's JWT and an active profile with a
+    verified stored phone; claims the OTP against purpose `delete_account`
+    (`delete_account_verify → delete_account`) and on success mints a
+    short-lived single-use deletion proof (SHA-256 hash stored in
+    `account_deletion_verifications`, 10-minute expiry) and returns
+    `{success: true, proof, expires_at}`. The proof is consumed atomically by
+    `delete_account` / `begin_account_deletion`.
 
-  The three code-consuming actions (`login`, `signup`, `reset_verify`) share
-  one check-and-claim routine (`checkAndClaimOtp`) that walks the row's
-  lifecycle in order — **purpose → expired → attempts → hash → atomic
-  claim**. Purpose is checked first and does not consume an attempt: a code
-  requested for one flow is refused by another flow's action for the same
-  number (`login → login`, `reset_verify → reset`, `signup → signup|verify`),
-  which is defence in depth on top of the phone number. Rows with a NULL
-  purpose (written before issue #71) skip the binding.
+  The code-consuming actions (`login`, `signup`, `reset_verify`,
+  `delete_account_verify`) share one check-and-claim routine
+  (`checkAndClaimOtp`) that walks the row's lifecycle in order — **purpose →
+  expired → attempts → hash → atomic claim**. Purpose is checked first and
+  does not consume an attempt: a code requested for one flow is refused by
+  another flow's action for the same number (`login → login`, `reset_verify →
+  reset`, `signup → signup|verify`, `delete_account_verify →
+  delete_account`), which is defence in depth on top of the phone number.
+  Rows with a NULL purpose (written before issue #71) skip the binding.
 
 Client wrappers for all of the above: `main/src/services/whatsappOtp.ts`
-(`sendWhatsAppOTP(phone, purpose)`, `verifyWhatsAppOTPForExistingUser`,
-`verifyWhatsAppOTPForLogin`, `verifyWhatsAppOTPForReset`,
+(`sendWhatsAppOTP(phone, purpose)` — `purpose` includes `delete_account`,
+`verifyWhatsAppOTPForExistingUser`, `verifyWhatsAppOTPForLogin`,
+`verifyWhatsAppOTPForReset`, `verifyWhatsAppOTPForDeleteAccount`,
 `completePasswordReset`, `isPhoneNumberRegistered`,
 `extractEdgeFunctionError` for parsing Edge Function error bodies into
 user-facing strings, `findClinicianByPhone` — looks up a clinician profile
 by WhatsApp number for the Site Data Coordinator signup step, see "Account
-roles" in `docs/CASE_AND_MTB_WORKFLOW.md`). Every verify wrapper now sends
-an explicit `action`; none of them rely on the server inferring one.
+roles" in `docs/CASE_AND_MTB_WORKFLOW.md`). `sendWhatsAppOTP` returns any
+machine-readable `code` from an error body (e.g. `no_verified_whatsapp`).
+Every verify wrapper now sends an explicit `action`; none of them rely on
+the server inferring one.
 
 ### One shared client OTP flow (issue #71)
 
@@ -177,9 +207,12 @@ Used by all five screens: `Login.tsx`, `Signup.tsx`, `ForgotPassword.tsx`,
 `Login.tsx`, `Signup.tsx`, `AuthCallback.tsx`, `VerifyWhatsApp.tsx` (a
 standalone re-verification page for phone numbers not collected at signup),
 `ForgotPassword.tsx` (4 steps: phone → otp → reset → success;
-`ResetPassword.tsx` is a thin wrapper around it), and the WhatsApp-number
-field of the profile dialog in `components/Layout.tsx` (change number →
-code → save). `CheckYourEmail.tsx` (a generic "check your email"
+`ResetPassword.tsx` is a thin wrapper around it), `DeleteAccount.tsx`
+(`/delete-account`, issue #93: cases → boards → verify via WhatsApp OTP or a
+fresh Google sign-in → type DELETE), the WhatsApp-number field of the profile
+dialog in `components/Layout.tsx` (change number → code → save), and
+`AccountStatusScreen.tsx` (pending-deletion restore / frozen coordinator /
+erased screens). `CheckYourEmail.tsx` (a generic "check your email"
 confirmation screen) also exists but is not routed or imported anywhere —
 see `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
@@ -241,6 +274,47 @@ WhatsApp-OTP forgot-password flow). These aren't dead in the sense of being
 unreachable — they're exported and could be wired up — but no page currently
 does. See `docs/LEGACY_AND_KNOWN_ISSUES.md`.
 
+### Account status and deletion (issue #93)
+
+Account lifecycle is part of the sign-in gate. `AuthContext.loadProfile`
+calls `get_my_account_status` (SQL) through the `delete_account` status
+action and dispatches one of four signed-in phases in
+`src/auth/authState.ts`; `decideRoute` (`src/auth/routeDecision.ts`) gates
+every route on it:
+
+- **active** → normal `ready` phase (plus `registration_incomplete` handling
+  above).
+- **pending deletion** → `account_pending_deletion`; `AccountStatusScreen`
+  shows "Your account will be deleted on {date}." with **Keep my account**
+  (calls `restore_account`, which restores the profile, owned cases, board
+  memberships/ownership and frozen coordinators) and **Sign out**. The
+  account reads/changes nothing in the database until restored or erased (RLS
+  and helper checks, not just the UI).
+- **frozen** (a Site Data Coordinator whose linked clinician has pending
+  deletion or was erased) → `account_frozen`; the status screen explains and
+  offers **Delete my account** (links to `/delete-account`, their own account
+  is active) and **Sign out**. Restoring the clinician unfreezes them.
+- **erased** → `account_erased`; permanent "Your account was deleted" screen
+  with **Sign out** only.
+
+`/delete-account` (`DeleteAccount.tsx`, reachable from the Layout profile menu
+→ Delete account, the Edit Profile dialog and `MobileNav`) runs the wizard in
+`src/services/deleteAccount.ts` against the `delete_account` Edge Function:
+`preflight` → optional `verify_google` or WhatsApp OTP (`delete_account`
+purpose + `verify_whatsapp_otp` action `delete_account_verify`) → `delete`.
+The user must type `DELETE` to confirm. Google fresh sign-in uses the
+`delete-account` flow above. WhatsApp OTP is offered when the profile has a
+verified WhatsApp number; otherwise the wizard requires fresh Google
+sign-in.
+
+Deleting signs out all sessions globally (`auth.admin.signOut(caller token,
+"global")`, best effort; returned as `signed_out`) and the wizard navigates
+to `/login` showing the permanent-deletion date. Signing in during the
+30-day window routes to the restore screen; on day 30 the scheduled
+`delete_account` job erases the account and its data. Full product rules,
+Edge Function contract, legal record and scheduler setup:
+`docs/ACCOUNT_DELETION.md`.
+
 ### Join-ticket identity for meetings (`meeting_participant_identity`)
 
 Meetings have the same problem from the other side: `jitsi-frontend` has no
@@ -270,6 +344,11 @@ joinable when the endpoint is down):
   and the board/room now come from the ticket rather than the page's URL
   params. `session_heartbeat` answers `session_active: false` when the reaper
   already ended the row, which is what tells the tab to join-or-create again.
+- **Issue #93 gates:** every action rejects a ticket for a board that is
+  closed (`mtbs.closed_at` set) with 403 `{error: "Board is closed"}`, and a
+  caller account that is not active (pending deletion / erased / frozen
+  coordinator) with 403 `{error: "Account is not active"}`. The request's
+  `display_name` is still never trusted.
 
 The ticket is not consumed, so a refresh or a rejoin re-binds cleanly, and it
 stays valid until `expires_at` — initially 2 hours, moved forward to
@@ -293,6 +372,9 @@ in that same file):
 - **`notify_opinion_added`** — `AFTER INSERT ON case_opinions` — fires when
   a new opinion, question answer, or reply is posted.
 
-All four notification/OTP Edge Functions live under
-`main/Supabase Edge Functions/` (Deno), currently git-untracked alongside
-the document-AI pipeline code — see the root `CLAUDE.md`.
+All notification/OTP/identity/deletion Edge Functions live under
+`main/supabase/functions/` (Deno): `send_whatsapp_otp`,
+`verify_whatsapp_otp`, `notify_case_created`, `notify_meeting`,
+`notify_opinion_added`, `meeting_participant_identity` and `delete_account`.
+Editing one changes nothing in production until it is explicitly deployed —
+see the root `CLAUDE.md`.

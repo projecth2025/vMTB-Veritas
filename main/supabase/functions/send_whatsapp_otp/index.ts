@@ -63,7 +63,7 @@ function json(payload: Record<string, unknown>, status = 200): Response {
 // code requested for one flow cannot be replayed into another (issue #71).
 // An unknown or absent purpose is stored as NULL: codes sent by a client
 // that predates this column still verify (NULL purpose is not checked).
-const KNOWN_PURPOSES = ["login", "signup", "reset", "verify"] as const;
+const KNOWN_PURPOSES = ["login", "signup", "reset", "verify", "delete_account"] as const;
 type OtpPurpose = (typeof KNOWN_PURPOSES)[number];
 
 function normalisePurpose(raw: unknown): OtpPurpose | null {
@@ -101,8 +101,53 @@ serve(async (req) => {
     const body = await req.json();
     // Normalised before anything else, so the rate limit below cannot be
     // sidestepped by alternating "+9199..." and "9199..." for the same phone.
-    const phone = normalisePhone(body?.phone);
+    let phone = normalisePhone(body?.phone);
     const purpose = normalisePurpose(body?.purpose);
+
+    // Account-deletion codes are only ever sent to the verified WhatsApp
+    // number already on the signed-in caller's profile (issue #93). The
+    // caller cannot choose an arbitrary number, and a pending/erased account
+    // cannot start another deletion.
+    if (purpose === "delete_account") {
+      const authHeader = req.headers.get("Authorization") ?? "";
+      const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+      if (!token) {
+        return json({ error: "Authentication required." }, 401);
+      }
+      const { data: callerData, error: callerErr } = await supabase.auth.getUser(token);
+      if (callerErr || !callerData?.user) {
+        return json({ error: "Invalid or expired session. Please log in again." }, 401);
+      }
+      const { data: profile, error: profileErr } = await supabase
+        .from("profiles")
+        .select("id, whatsapp_number, whatsapp_verified, deleted_at, erased_at")
+        .eq("id", callerData.user.id)
+        .maybeSingle();
+      if (profileErr) {
+        console.error("[send_whatsapp_otp] delete-account profile lookup failed:", profileErr.code);
+        return limitUnavailable();
+      }
+      if (!profile) {
+        return json({ error: "Account not found." }, 404);
+      }
+      if (profile.erased_at) {
+        return json({ error: "This account has already been permanently deleted." }, 403);
+      }
+      if (profile.deleted_at) {
+        return json({ error: "This account is already scheduled for deletion." }, 409);
+      }
+      const storedPhone = normalisePhone(profile.whatsapp_number);
+      if (!profile.whatsapp_verified || !storedPhone) {
+        return json(
+          { error: "No verified WhatsApp number on this account.", code: "no_verified_whatsapp" },
+          400,
+        );
+      }
+      if (phone && phone !== storedPhone) {
+        return json({ error: "Enter the WhatsApp number on your account." }, 403);
+      }
+      phone = storedPhone;
+    }
 
     if (!phone) {
       return json({ error: "phone is required" }, 400);

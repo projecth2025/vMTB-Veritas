@@ -61,6 +61,9 @@ export interface Case {
   treatmentPlan?: any;
   followUps?: FollowUp[];
   ownerId?: string;
+  /** True when the case's owner account is pending deletion/erased (issue #93):
+   * the case stays visible but is read-only and the owner is "Deleted user". */
+  ownerDeleted?: boolean;
 }
 
 export interface VerifiedSnapshot {
@@ -80,6 +83,8 @@ export interface Opinion {
   authorUserId: string;
   content: string;
   createdAt: string;
+  /** Author's account is pending deletion or erased (issue #93): show "Deleted user". */
+  authorDeleted?: boolean;
 }
 
 interface GetCaseByIdOptions {
@@ -109,9 +114,41 @@ export interface MTB {
   name: string;
   experts: number;
   cases: string[];
-  ownerId?: string;
+  ownerId?: string | null;
+  /** Set when the board was closed by owner handover (issue #93): no owner,
+   * read-only, kept for legal purposes. */
+  closedAt?: string | null;
   joinCode?: string;
   notificationEnabled?: boolean;
+}
+
+export interface MtbMember {
+  userId: string;
+  fullName: string;
+  profession: string | null;
+  role: string | null;
+  isOwner: boolean;
+  isCoOwner: boolean;
+  joinedAt: string | null;
+  isYou: boolean;
+  isDeleted: boolean;
+  /** False for pending/frozen/erased accounts; only active members can take over. */
+  isActive: boolean;
+}
+
+export interface LeaveMtbResult {
+  ok: boolean;
+  role: 'owner' | 'member' | 'none' | string;
+  outcome:
+    | 'handover'
+    | 'closed'
+    | 'left'
+    | 'not_member'
+    | 'not_found'
+    | 'already_closed'
+    | string;
+  successorUserId?: string | null;
+  successorWasCoOwner?: boolean;
 }
 
 interface CasesContextType {
@@ -143,7 +180,9 @@ interface CasesContextType {
   unarchiveCase: (caseId: string) => Promise<Case | null>;
   createMTB: (name: string) => Promise<void>;
   joinMTB: (joinCode: string) => Promise<void>;
-  leaveMTB: (mtbId: string) => Promise<void>;
+  leaveMTB: (mtbId: string, successorUserId?: string | null) => Promise<LeaveMtbResult>;
+  getMtbMembers: (mtbId: string) => Promise<MtbMember[]>;
+  setMtbCoOwner: (mtbId: string, userId: string, isCoOwner: boolean) => Promise<void>;
   addCaseToMTB: (mtbId: string, caseId: string) => Promise<void>;
   addCaseToMTBs: (caseId: string, mtbIds: string[]) => Promise<void>;
   removeCaseFromMTB: (mtbId: string, caseId: string) => Promise<void>;
@@ -182,6 +221,7 @@ interface CaseRow {
   request_id?: string | null;
   treatment_plan?: unknown;
   owner_id?: string;
+  owner_deleted?: boolean | null;
 }
 
 export interface OpinionRow {
@@ -233,6 +273,7 @@ const mapCaseRow = (row: CaseRow): Case => ({
   requestId: row.request_id || null,
   treatmentPlan: row.treatment_plan,
   ownerId: row.owner_id,
+  ownerDeleted: row.owner_deleted === true,
 });
 
 export const mapOpinionRow = (o: OpinionRow): Opinion => ({
@@ -245,6 +286,29 @@ export const mapOpinionRow = (o: OpinionRow): Opinion => ({
   content: o.opinion_text,
   createdAt: o.created_at,
 });
+
+// Mark opinions whose author's account is pending deletion or erased so the
+// UI shows "Deleted user" (issue #93). One server round trip for the whole
+// list; failures just leave the existing anonymous labels in place.
+async function markDeletedOpinionAuthors(opinions: Opinion[]): Promise<Opinion[]> {
+  const authorIds = Array.from(
+    new Set(opinions.map((o) => o.authorUserId).filter((id): id is string => Boolean(id))),
+  );
+  if (authorIds.length === 0) return opinions;
+  try {
+    const { data, error } = await supabase.rpc('get_deleted_account_ids', {
+      p_user_ids: authorIds,
+    });
+    if (error || !Array.isArray(data)) return opinions;
+    const deleted = new Set(data.map(String));
+    if (deleted.size === 0) return opinions;
+    return opinions.map((o) =>
+      deleted.has(o.authorUserId) ? { ...o, authorDeleted: true } : o,
+    );
+  } catch {
+    return opinions;
+  }
+}
 
 export function CasesProvider({ children }: { children: ReactNode }) {
   const { user, role, effectiveOwnerId } = useAuth();
@@ -404,9 +468,11 @@ export function CasesProvider({ children }: { children: ReactNode }) {
         return {
           id: mtb.id,
           name: mtb.name,
-          experts: (memberCount || 0) + 1,
+          // A closed board has no owner, so only count members there.
+          experts: (memberCount || 0) + (mtb.owner_id ? 1 : 0),
           cases: (mtbCases || []).map(c => c.case_id),
-          ownerId: mtb.owner_id,
+          ownerId: mtb.owner_id ?? null,
+          closedAt: mtb.closed_at ?? null,
           joinCode: mtb.join_code,
           notificationEnabled: mtb.notification_enabled ?? true,
         };
@@ -598,11 +664,35 @@ export function CasesProvider({ children }: { children: ReactNode }) {
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'mtbs' },
         (payload) => {
-          const row = payload.new as { id?: string; name?: string; notification_enabled?: boolean | null };
+          const row = payload.new as {
+            id?: string;
+            name?: string;
+            notification_enabled?: boolean | null;
+            owner_id?: string | null;
+            closed_at?: string | null;
+          };
           if (!row?.id) return;
+          // Handover changes the board's owner and may close it. If the
+          // signed-in user is no longer the owner (or the board closed),
+          // their membership list has to be re-read rather than patched,
+          // since a closed board has no owner but still has members.
+          const existing = mtbsRef.current.find(m => m.id === row.id);
+          if (
+            existing &&
+            (existing.ownerId !== (row.owner_id ?? null) ||
+              (existing.closedAt ?? null) !== (row.closed_at ?? null))
+          ) {
+            void refetchMTBs();
+          }
           setMTBs(prev => prev.map(m => (
             m.id === row.id
-              ? { ...m, name: row.name ?? m.name, notificationEnabled: row.notification_enabled ?? true }
+              ? {
+                  ...m,
+                  name: row.name ?? m.name,
+                  notificationEnabled: row.notification_enabled ?? true,
+                  ownerId: row.owner_id ?? null,
+                  closedAt: row.closed_at ?? null,
+                }
               : m
           )));
         }
@@ -820,6 +910,7 @@ export function CasesProvider({ children }: { children: ReactNode }) {
       experts: 1,
       cases: [],
       ownerId: data.owner_id,
+      closedAt: data.closed_at ?? null,
       joinCode: data.join_code,
       notificationEnabled: data.notification_enabled ?? true,
     }]);
@@ -845,6 +936,9 @@ export function CasesProvider({ children }: { children: ReactNode }) {
       if (error.message.includes('OWN_MTB')) {
         throw new Error('You cannot join your own MTB');
       }
+      if (error.message.includes('BOARD_CLOSED')) {
+        throw new Error('This board is closed and can no longer be joined.');
+      }
       throw error;
     }
 
@@ -852,16 +946,89 @@ export function CasesProvider({ children }: { children: ReactNode }) {
     await refetchMTBs();
   }, [userId, refetchMTBs]);
 
-  const leaveMTB = useCallback(async (mtbId: string) => {
+  const leaveMTB = useCallback(async (mtbId: string, successorUserId?: string | null): Promise<LeaveMtbResult> => {
     if (!ownUserId) throw new Error('User not authenticated');
 
-    // The counterpart server path (issue #92): leave_mtb deletes only the
-    // caller's own membership row, which is the one thing the new RLS
-    // policies no longer let this browser do for itself.
-    const { error } = await supabase.rpc('leave_mtb', { p_mtb_id: mtbId });
-    if (error) throw error;
+    // The counterpart server path (issue #92/#93): leave_mtb deletes the
+    // caller's own membership row, or for an owner runs the handover rules
+    // (optional chosen successor) and returns what happened.
+    const { data, error } = await supabase.rpc('leave_mtb', {
+      p_mtb_id: mtbId,
+      p_successor_user_id: successorUserId ?? null,
+    });
+    if (error) {
+      const message = error.message || '';
+      if (message.includes('BOARD_CLOSED')) {
+        throw new Error('This board is closed and can no longer be changed.');
+      }
+      if (message.includes('INVALID_SUCCESSOR')) {
+        throw new Error('Choose an active member who can take over this board.');
+      }
+      if (message.includes('NOT_OWNER')) {
+        throw new Error('Only the board owner can hand over this board.');
+      }
+      if (message.includes('NOT_AUTHENTICATED')) {
+        throw new Error('Please sign in again.');
+      }
+      throw error;
+    }
+
+    const parsed = (data ?? {}) as Record<string, any>;
+    const result: LeaveMtbResult = {
+      ok: parsed.ok !== false,
+      role: (parsed.role ?? 'none') as LeaveMtbResult['role'],
+      outcome: (parsed.outcome ?? 'left') as LeaveMtbResult['outcome'],
+      successorUserId: parsed.successor_user_id ?? null,
+      successorWasCoOwner: parsed.successor_was_co_owner === true,
+    };
 
     setMTBs(prev => prev.filter(m => m.id !== mtbId));
+    return result;
+  }, [ownUserId]);
+
+  const getMtbMembers = useCallback(async (mtbId: string): Promise<MtbMember[]> => {
+    const { data, error } = await supabase.rpc('get_mtb_members', { p_mtb_id: mtbId });
+    if (error) throw error;
+    return ((data ?? []) as Array<Record<string, any>>).map((row) => ({
+      userId: row.user_id,
+      fullName: row.full_name || 'Deleted user',
+      profession: row.profession ?? null,
+      role: row.role ?? null,
+      isOwner: row.is_owner === true,
+      isCoOwner: row.is_co_owner === true,
+      joinedAt: row.joined_at ?? null,
+      isYou: row.is_you === true,
+      isDeleted: row.is_deleted === true,
+      isActive: row.is_active !== false,
+    }));
+  }, []);
+
+  const setMtbCoOwner = useCallback(async (mtbId: string, targetUserId: string, isCoOwner: boolean) => {
+    if (!ownUserId) throw new Error('User not authenticated');
+    const { error } = await supabase.rpc('set_mtb_co_owner', {
+      p_mtb_id: mtbId,
+      p_user_id: targetUserId,
+      p_is_co_owner: isCoOwner,
+    });
+    if (error) {
+      const message = error.message || '';
+      if (message.includes('BOARD_CLOSED')) {
+        throw new Error('This board is closed and can no longer be changed.');
+      }
+      if (message.includes('NOT_OWNER')) {
+        throw new Error('Only the board owner can manage co-owners.');
+      }
+      if (message.includes('INVALID_MEMBER')) {
+        throw new Error('Only active members of this board can be co-owners.');
+      }
+      if (message.includes('BOARD_NOT_FOUND')) {
+        throw new Error('Board not found.');
+      }
+      if (message.includes('NOT_AUTHENTICATED')) {
+        throw new Error('Please sign in again.');
+      }
+      throw error;
+    }
   }, [ownUserId]);
 
   const addCaseToMTB = useCallback(async (mtbId: string, caseId: string) => {
@@ -996,7 +1163,7 @@ export function CasesProvider({ children }: { children: ReactNode }) {
       .eq('mtb_id', mtbId)
       .order('created_at', { ascending: true });
     if (error) throw error;
-    return (data || []).map(mapOpinionRow);
+    return markDeletedOpinionAuthors((data || []).map(mapOpinionRow));
   }, []);
 
   const getCaseById = useCallback(async (id: string, options: GetCaseByIdOptions = {}): Promise<Case | null> => {
@@ -1056,7 +1223,7 @@ export function CasesProvider({ children }: { children: ReactNode }) {
         id: q.id,
         text: q.question_text,
       })),
-      opinions: opinions.map(mapOpinionRow),
+      opinions: await markDeletedOpinionAuthors(opinions.map(mapOpinionRow)),
       followUps: (followUpsResult.data || []).map(f => ({
         id: f.id,
         caseId: f.case_id,
@@ -1086,6 +1253,8 @@ export function CasesProvider({ children }: { children: ReactNode }) {
     createMTB,
     joinMTB,
     leaveMTB,
+    getMtbMembers,
+    setMtbCoOwner,
     addCaseToMTB,
     addCaseToMTBs,
     removeCaseFromMTB,
@@ -1100,7 +1269,7 @@ export function CasesProvider({ children }: { children: ReactNode }) {
     syncMtbCaseIds,
   }), [
     cases, mtbs, casesLoading, mtbsLoading, refetchCases, refetchMTBs, createCase, updateCase,
-    deleteCase, verifySummary, saveSummaryEdit, regenerateSummary, refreshCase, archiveCase, unarchiveCase, createMTB, joinMTB, leaveMTB,
+    deleteCase, verifySummary, saveSummaryEdit, regenerateSummary, refreshCase, archiveCase, unarchiveCase, createMTB, joinMTB, leaveMTB, getMtbMembers, setMtbCoOwner,
     addCaseToMTB, addCaseToMTBs, removeCaseFromMTB, updateMTBName, updateMTBNotification, addOpinion,
     updateOpinion, addFollowUp, getCaseById, getCaseOpinions, refreshProcessingCases, syncMtbCaseIds,
   ]);

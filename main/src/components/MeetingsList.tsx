@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router-dom';
-import { CalendarDays, Clock, Users, Video, AlertCircle, FileText, ChevronRight } from 'lucide-react';
+import { CalendarDays, Clock, Users, Video, AlertCircle, FileText, ChevronRight, Lock } from 'lucide-react';
 import { useActiveMeeting } from '../hooks/useActiveMeeting';
 import { useMeetingHistory, MeetingHistoryItem } from '../hooks/useMeetingHistory';
 import { openMeetingTab } from '../utils/roomName';
@@ -10,6 +10,8 @@ import { useRolePrefix } from './RoleRoute';
 interface MeetingsListProps {
   mtbId: string;
   mtb: { id: string; name: string; notificationEnabled?: boolean };
+  /** Closed board (issue #93): read-only, no meetings can be held. */
+  closed?: boolean;
   onToggleNotification: (enabled: boolean) => void;
   togglingNotification: boolean;
 }
@@ -129,7 +131,7 @@ function MeetingCard({ meeting, mtbId }: { meeting: MeetingHistoryItem; mtbId: s
   );
 }
 
-export function MeetingsList({ mtbId, mtb, onToggleNotification, togglingNotification }: MeetingsListProps) {
+export function MeetingsList({ mtbId, mtb, closed = false, onToggleNotification, togglingNotification }: MeetingsListProps) {
   const { activeMeeting, loading: activeLoading } = useActiveMeeting(mtbId);
   const { meetings, loading: historyLoading, error: historyError } = useMeetingHistory(mtbId);
   const isMobile = useIsMobile();
@@ -158,35 +160,42 @@ export function MeetingsList({ mtbId, mtb, onToggleNotification, togglingNotific
 
   return (
     <div className="space-y-4">
-      {/* Notification toggle */}
-      <div className="flex items-center justify-between bg-surface rounded-xl border border-border p-4">
-        <div className="flex items-center gap-2">
-          {mtb.notificationEnabled !== false ? (
-            <span className="text-info text-sm">🔔</span>
-          ) : (
-            <span className="text-text-subtle text-sm">🔕</span>
-          )}
-          <span className="text-sm text-text-muted">Notify MTB members about meetings</span>
+      {/* Notification toggle (hidden on a closed board, where nothing can be changed) */}
+      {closed ? (
+        <div className="flex items-center gap-2 bg-surface rounded-xl border border-border p-4 text-sm text-text-muted">
+          <Lock className="w-4 h-4 text-text-faint flex-shrink-0" />
+          <span>This board is closed. Past meetings can still be viewed, but no meetings can be held.</span>
         </div>
-        <button
-          onClick={() => onToggleNotification(mtb.notificationEnabled === false)}
-          disabled={togglingNotification}
-          className={`relative inline-flex h-6 w-11 flex-shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50 ${
-            mtb.notificationEnabled !== false ? 'bg-info-solid' : 'bg-border-strong'
-          }`}
-          role="switch"
-          aria-checked={mtb.notificationEnabled !== false}
-        >
-          <span
-            className={`inline-block h-5 w-5 transform rounded-full bg-on-solid shadow transition duration-200 mt-0.5 ${
-              mtb.notificationEnabled !== false ? 'translate-x-5' : 'translate-x-0.5'
+      ) : (
+        <div className="flex items-center justify-between bg-surface rounded-xl border border-border p-4">
+          <div className="flex items-center gap-2">
+            {mtb.notificationEnabled !== false ? (
+              <span className="text-info text-sm">🔔</span>
+            ) : (
+              <span className="text-text-subtle text-sm">🔕</span>
+            )}
+            <span className="text-sm text-text-muted">Notify MTB members about meetings</span>
+          </div>
+          <button
+            onClick={() => onToggleNotification(mtb.notificationEnabled === false)}
+            disabled={togglingNotification}
+            className={`relative inline-flex h-6 w-11 flex-shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50 ${
+              mtb.notificationEnabled !== false ? 'bg-info-solid' : 'bg-border-strong'
             }`}
-          />
-        </button>
-      </div>
+            role="switch"
+            aria-checked={mtb.notificationEnabled !== false}
+          >
+            <span
+              className={`inline-block h-5 w-5 transform rounded-full bg-on-solid shadow transition duration-200 mt-0.5 ${
+                mtb.notificationEnabled !== false ? 'translate-x-5' : 'translate-x-0.5'
+              }`}
+            />
+          </button>
+        </div>
+      )}
 
-      {/* Active Meeting Banner */}
-      {activeMeeting && (
+      {/* Active Meeting Banner (not on a closed board) */}
+      {!closed && activeMeeting && (
         <div className="bg-success-bg border border-success-border rounded-xl p-4">
           <div className={`flex items-center justify-between ${isMobile ? 'flex-col gap-3' : ''}`}>
             <div className="flex-1">
@@ -210,7 +219,7 @@ export function MeetingsList({ mtbId, mtb, onToggleNotification, togglingNotific
       )}
 
       {/* Start Meeting button (when no active meeting) */}
-      {!activeMeeting && (
+      {!closed && !activeMeeting && (
         <button
           onClick={startMeeting}
           className={`w-full flex items-center justify-center gap-2 bg-success-solid text-on-solid rounded-xl py-3 text-sm font-medium hover:bg-success-solid-hover transition-colors ${
@@ -233,7 +242,9 @@ export function MeetingsList({ mtbId, mtb, onToggleNotification, togglingNotific
           <div className="bg-surface rounded-xl border border-border p-8 text-center">
             <Video className="w-8 h-8 text-text-faint mx-auto mb-2" />
             <p className="text-sm text-text-subtle">No meetings yet.</p>
-            <p className="text-xs text-text-subtle mt-1">Start a meeting to see it appear here.</p>
+            <p className="text-xs text-text-subtle mt-1">
+              {closed ? 'Past meetings will appear here.' : 'Start a meeting to see it appear here.'}
+            </p>
           </div>
         ) : (
           <div className="space-y-2">

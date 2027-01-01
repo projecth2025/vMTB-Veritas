@@ -26,6 +26,8 @@ import { SampleBoard } from './pages/SampleBoard';
 import { RoleRoute } from './components/RoleRoute';
 import { decideRoute } from './auth/routeDecision';
 import { ProfileErrorScreen } from './components/ProfileErrorScreen';
+import { AccountStatusScreen } from './components/AccountStatusScreen';
+import { DeleteAccount } from './pages/DeleteAccount';
 
 // Root `/`: decides where the visitor goes next via the single shared
 // decideRoute() -- the same function RoleRoute uses (issue #70), so the
@@ -48,6 +50,13 @@ function AuthRedirect() {
       // Profile load failed (or the role is missing): show the retry
       // screen instead of redirecting to /signup.
       return <ProfileErrorScreen reason={decision.reason} />;
+    case 'account_status':
+      return (
+        <AccountStatusScreen
+          restriction={decision.restriction}
+          restoreDeadlineAt={decision.restoreDeadlineAt}
+        />
+      );
     case 'render':
       // Recovery hash on /reset-password: let the reset page stay up.
       return null;
@@ -130,6 +139,14 @@ function App() {
               <Route path="/auth/callback" element={<AuthCallback />} />
               <Route path="/forgot-password" element={<ForgotPassword />} />
               <Route path="/reset-password" element={<ResetPassword />} />
+              <Route
+                path="/delete-account"
+                element={
+                  <RoleRoute allowedRoles={['clinician', 'site_data_coordinator', 'mtb_expert']}>
+                    <DeleteAccount />
+                  </RoleRoute>
+                }
+              />
 
             {/* Clinician (bare paths) */}
             <Route path="/my-cases" element={<RoleRoute allowedRoles={['clinician']}><MyCases /></RoleRoute>} />

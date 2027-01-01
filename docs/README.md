@@ -21,16 +21,24 @@ repo is structured as a monorepo.
   view, column-by-column, plus which tables actually enforce RLS (a
   handful; `profiles` was found enabled live on 2026-09-21,
   `case_opinions`/`case_questions`/`mtbs`/`mtb_cases` were enabled
-  2026-09-27 for the account-roles feature, and
+  2026-09-27 for the account-roles feature,
   `meeting_sessions`/`meeting_participants`/`mtb_members` by issue #92 on
-  2026-12-10) and a flagged
+  2026-12-10, and issue #93 adds the private deletion/legal tables and
+  additional RLS/helper rules) and a flagged
   committed-secret finding.
+- **[`ACCOUNT_DELETION.md`](ACCOUNT_DELETION.md)** — self-service account
+  deletion (issue #93): the `/delete-account` wizard, server-side WhatsApp
+  OTP / fresh Google verification, immediate "Deleted user" anonymisation,
+  board co-owner/handover and closed-board rules, the 30-day restore window,
+  day-30 erasure and S3 purge, the private 5-year legal record, the
+  `delete_account` Edge Function contract, and the `pg_cron`/Vault setup.
 - **[`DOCUMENT_AI_PIPELINE.md`](DOCUMENT_AI_PIPELINE.md)** — how an uploaded
   case document becomes an anonymized, AI-summarized report: the AWS Lambda
   chain, S3 layout, Bedrock models, exactly where files/summaries end up
   stored, and how owner edits are committed and processed as pipeline runs.
 - **[`AUTH_AND_NOTIFICATIONS.md`](AUTH_AND_NOTIFICATIONS.md)** — Google
-  OAuth / phone+password / WhatsApp OTP login flows, the notification Edge
+  OAuth / phone+password / WhatsApp OTP login flows, account-status routing
+  (pending deletion / frozen / erased), the notification/OTP/identity Edge
   Functions, and the per-user light/dark theme (engine, semantic colour
   tokens, the `check:theme` guard).
 - **[`CASE_AND_MTB_WORKFLOW.md`](CASE_AND_MTB_WORKFLOW.md)** — the three

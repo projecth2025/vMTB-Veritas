@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../Supabase/client';
+import {
+  getAccountStatus,
+  verifyGoogleForDeleteAccount,
+} from '../services/deleteAccount';
+
+// Storage keys shared with the DeleteAccount wizard / Login page (issue #93).
+const VERIFICATION_KEY = 'vmtb.deleteAccount.verification';
+const AUTH_ERROR_KEY = 'vmtb.deleteAccount.authError';
 
 /**
  * AuthCallback handles the Google OAuth redirect.
@@ -21,6 +29,9 @@ export function AuthCallback() {
   const [status, setStatus] = useState('Authenticating...');
 
   useEffect(() => {
+    const flow = new URLSearchParams(window.location.search).get('flow');
+    const isDeleteAccountFlow = flow === 'delete-account';
+
     const handleCallback = async () => {
       try {
         // Wait for Supabase to process the OAuth tokens from the URL hash
@@ -69,9 +80,46 @@ export function AuthCallback() {
       const googleUserId = user.id;
       const googleName = user.user_metadata?.full_name || user.user_metadata?.name || '';
 
+      if (isDeleteAccountFlow) {
+        // Settings → Delete account → "Sign in with Google again". The fresh
+        // session is exchanged for a single-use proof that the wizard sends
+        // with the delete request.
+        setStatus('Verifying your Google sign-in...');
+        try {
+          const { proof, expiresAt } = await verifyGoogleForDeleteAccount();
+          window.sessionStorage.setItem(
+            VERIFICATION_KEY,
+            JSON.stringify({ proof, expires_at: expiresAt, user_id: googleUserId })
+          );
+          window.sessionStorage.removeItem(AUTH_ERROR_KEY);
+          navigate('/delete-account', { replace: true });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Google verification failed. Please try again.';
+          window.sessionStorage.setItem(AUTH_ERROR_KEY, message);
+          navigate('/delete-account', { replace: true });
+        }
+        return;
+      }
+
       if (!googleEmail) {
         setStatus('Could not retrieve email from Google. Redirecting...');
         setTimeout(() => navigate('/login'), 2000);
+        return;
+      }
+
+      // A pending, frozen or erased account is routed to its status screen by
+      // AuthContext/route guards; send it to the root rather than checking
+      // profiles (whose RLS hides those rows).
+      setStatus('Checking your account...');
+      try {
+        const accountStatus = await getAccountStatus();
+        if (accountStatus.status !== 'active') {
+          navigate('/', { replace: true });
+          return;
+        }
+      } catch {
+        navigate('/', { replace: true });
         return;
       }
 
@@ -80,8 +128,6 @@ export function AuthCallback() {
       // button (Login or Sign up) sent the user through Google OAuth, so a
       // fully registered account is always sent to the dashboard, never
       // back to the signup form.
-      setStatus('Checking your account...');
-
       const { data: profile, error: profileError } = await supabase
         .from('profiles')
         .select('id, whatsapp_verified')

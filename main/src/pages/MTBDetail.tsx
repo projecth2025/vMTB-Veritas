@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Plus, Copy, Check, LogOut, Video, Pencil, Users, FileText } from 'lucide-react';
+import { Plus, Copy, Check, LogOut, Video, Pencil, Users, FileText, Lock, Crown } from 'lucide-react';
 import { Layout } from '../components/Layout';
 import { Modal } from '../components/Modal';
 import { MeetingsList } from '../components/MeetingsList';
-import { useCases, Case } from '../context/CasesContext';
+import { useCases, Case, MtbMember } from '../context/CasesContext';
 import { supabase } from '../Supabase/client';
 import { useAuth } from '../context/AuthContext';
 import { useRolePrefix } from '../components/RoleRoute';
@@ -18,12 +18,43 @@ import { useRealtimeResync } from '../hooks/useRealtimeResync';
 import { useRealtimeAuthToken } from '../hooks/useRealtimeAuth';
 import { openMeetingTab } from '../utils/roomName';
 
-type MTBDetailTab = 'cases' | 'meetings';
+type MTBDetailTab = 'cases' | 'meetings' | 'members';
+
+function roleDisplayLabel(role: string | null): string {
+  switch (role) {
+    case 'clinician':
+      return 'Clinician';
+    case 'site_data_coordinator':
+      return 'Site Data Coordinator';
+    case 'mtb_expert':
+      return 'MTB Expert';
+    default:
+      return '';
+  }
+}
+
+function memberOptionLabel(member: MtbMember): string {
+  const meta = [member.isDeleted ? '' : member.profession, roleDisplayLabel(member.role)]
+    .filter(Boolean)
+    .join(', ');
+  return meta ? `${member.fullName} (${meta})` : member.fullName;
+}
 
 export function MTBDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { cases, mtbs, mtbsLoading, addCaseToMTB, leaveMTB, updateMTBName, updateMTBNotification, syncMtbCaseIds } = useCases();
+  const {
+    cases,
+    mtbs,
+    mtbsLoading,
+    addCaseToMTB,
+    leaveMTB,
+    getMtbMembers,
+    setMtbCoOwner,
+    updateMTBName,
+    updateMTBNotification,
+    syncMtbCaseIds,
+  } = useCases();
   const { user, role, effectiveOwnerId } = useAuth();
   const rolePrefix = useRolePrefix();
   const isMobile = useIsMobile();
@@ -39,6 +70,16 @@ export function MTBDetail() {
   const [newMtbName, setNewMtbName] = useState('');
   const [togglingNotification, setTogglingNotification] = useState(false);
 
+  // Members tab / co-owner role / owner handover (issue #93)
+  const [members, setMembers] = useState<MtbMember[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersError, setMembersError] = useState<string | null>(null);
+  const [togglingCoOwnerId, setTogglingCoOwnerId] = useState<string | null>(null);
+  const [ownerLeaveOpen, setOwnerLeaveOpen] = useState(false);
+  const [ownerLeaveSuccessor, setOwnerLeaveSuccessor] = useState('');
+  const [ownerLeavePending, setOwnerLeavePending] = useState(false);
+  const [ownerLeaveError, setOwnerLeaveError] = useState<string | null>(null);
+
   // Drag-to-scroll state
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -46,13 +87,17 @@ export function MTBDetail() {
   const [scrollLeft, setScrollLeft] = useState(0);
 
   const mtb = mtbs.find((m) => m.id === id);
-  const isOwner = mtb?.ownerId === effectiveOwnerId;
+  const isClosed = Boolean(mtb?.closedAt);
+  const isOwner = Boolean(mtb?.ownerId && mtb.ownerId === effectiveOwnerId) && !isClosed;
   // Walkthrough tip: Add Case and Meeting. It only points at the Meeting
   // button; the modal with Start Meeting (which boots the meeting VM) is
   // never opened by the tour.
   useTourGroup('mtb_board', Boolean(mtb));
-  // Only allow adding verified, non-archived cases to MTBs
-  const availableCases = cases.filter((c) => !mtb?.cases.includes(c.id) && c.caseState === 'verified' && !c.archivedAt);
+  // Only allow adding verified, non-archived cases to MTBs (a closed board
+  // is read-only: nothing can be added or changed).
+  const availableCases = isClosed
+    ? []
+    : cases.filter((c) => !mtb?.cases.includes(c.id) && c.caseState === 'verified' && !c.archivedAt);
   // Refetch the table only when this board's membership actually changes --
   // not whenever any MTB in context changes (rename, notification toggle).
   const mtbCaseKey = mtb ? [...mtb.cases].sort().join(',') : '';
@@ -112,6 +157,7 @@ export function MTBDetail() {
             cancerType: row.cancer_type,
             createdDate: row.created_at.split('T')[0],
             ownerId: row.owner_id,
+            ownerDeleted: row.owner_deleted === true,
             summaryStatus: row.summary_status || 'processing',
             // Same fallback as CasesContext's mapCaseRow: derive the state
             // from summary_status if the row predates `case_state` (issue #68).
@@ -304,10 +350,107 @@ export function MTBDetail() {
       navigate(`${rolePrefix}/mtbs`);
     } catch (err) {
       console.error('Failed to leave MTB:', err);
-      showToast.error('Failed to leave MTB. Please try again.');
+      showToast.error(err instanceof Error ? err.message : 'Failed to leave MTB. Please try again.');
       throw err;
     }
   });
+
+  // Members / co-owner grants / owner handover (issue #93).
+  const fetchMembers = useCallback(async () => {
+    if (!id) return;
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const list = await getMtbMembers(id);
+      setMembers(list);
+    } catch (err) {
+      console.error('Failed to fetch MTB members:', err);
+      setMembersError('Could not load board members.');
+    } finally {
+      setMembersLoading(false);
+    }
+  }, [id, getMtbMembers]);
+
+  // Re-read on the Members tab and whenever the owner opens the leave
+  // dialog (the handover options come from the same list).
+  useEffect(() => {
+    if (!id || !mtb) return;
+    if (activeTab !== 'members' && !ownerLeaveOpen) return;
+    void fetchMembers();
+  }, [id, mtb, activeTab, ownerLeaveOpen, fetchMembers]);
+
+  const activeCoOwners = members.filter((m) => !m.isOwner && m.isCoOwner && m.isActive);
+  const activeMembers = members.filter((m) => !m.isOwner && m.isActive);
+  const activeClinicians = activeMembers.filter((m) => m.role === 'clinician');
+  const defaultClinicianId = activeClinicians[0]?.userId ?? null;
+
+  const openOwnerLeave = () => {
+    setOwnerLeaveSuccessor('');
+    setOwnerLeaveError(null);
+    setOwnerLeaveOpen(true);
+  };
+
+  const handleOwnerLeave = async () => {
+    if (!id || ownerLeavePending) return;
+    setOwnerLeavePending(true);
+    setOwnerLeaveError(null);
+    try {
+      // Empty means "no choice": the server applies the default
+      // co-owner / earliest Clinician / close rules.
+      const chosen = ownerLeaveSuccessor.trim() || null;
+      const result = await leaveMTB(id, chosen);
+      if (result.outcome === 'closed') {
+        showToast.success('Board closed. Members can still view it.');
+      } else if (result.outcome === 'handover') {
+        showToast.success('Ownership transferred.');
+      } else {
+        showToast.success('You have left the MTB');
+      }
+      setOwnerLeaveOpen(false);
+      navigate(`${rolePrefix}/mtbs`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to leave the MTB. Please try again.';
+      setOwnerLeaveError(message);
+      showToast.error(message);
+    } finally {
+      setOwnerLeavePending(false);
+    }
+  };
+
+  const handleToggleCoOwner = async (member: MtbMember) => {
+    if (!id || togglingCoOwnerId) return;
+    setTogglingCoOwnerId(member.userId);
+    try {
+      await setMtbCoOwner(id, member.userId, !member.isCoOwner);
+      await fetchMembers();
+      showToast.success(
+        member.isCoOwner
+          ? `${member.fullName} is no longer a co-owner`
+          : `${member.fullName} is now a co-owner`,
+      );
+    } catch (err) {
+      showToast.error(err instanceof Error ? err.message : 'Could not update the co-owner.');
+    } finally {
+      setTogglingCoOwnerId(null);
+    }
+  };
+
+  const memberMeta = (member: MtbMember) => {
+    if (member.isDeleted) return 'Deleted account';
+    const parts = [member.profession, roleDisplayLabel(member.role)].filter(Boolean);
+    if (!member.isActive) parts.push('Inactive account');
+    return parts.join(' · ');
+  };
+
+  const ownerLeaveMode: 'auto' | 'co_owners' | 'members' | 'close' = membersLoading
+    ? 'auto'
+    : activeCoOwners.length === 1
+      ? 'auto'
+      : activeCoOwners.length > 1
+        ? 'co_owners'
+        : activeMembers.length === 0
+          ? 'close'
+          : 'members';
 
   if (!mtb && mtbsLoading) {
     return (
@@ -332,6 +475,17 @@ export function MTBDetail() {
   return (
     <Layout wide>
       <div className={isMobile ? 'space-y-4' : 'space-y-6'}>
+        {isClosed && (
+          <div className="rounded-xl border border-warning-border bg-warning-bg p-4 flex items-start gap-3" role="status">
+            <Lock className="w-5 h-5 text-warning-text flex-shrink-0 mt-0.5" />
+            <div className="text-sm text-warning-text">
+              <p className="font-medium">This board is closed</p>
+              <p className="mt-0.5">
+                It has no owner and is kept for legal purposes. Members can still view the board, its cases and past meetings, but nothing can be added or changed and no meetings can be held.
+              </p>
+            </div>
+          </div>
+        )}
         <div className={`bg-surface rounded-xl shadow-sm border border-border ${isMobile ? 'p-4 space-y-3' : 'p-6'}`}>
           <div className={`flex ${isMobile ? 'flex-col gap-3' : 'justify-between items-center'}`}>
             <div className="flex-1">
@@ -386,7 +540,7 @@ export function MTBDetail() {
               )}
             </div>
             <div className={`flex items-center ${isMobile ? 'w-full justify-end gap-2' : 'gap-3'}`}>
-              {!isOwner && (
+              {!isOwner && !isClosed && (
                 <button
                   onClick={leaveAction.ask}
                   disabled={leaveAction.pending}
@@ -398,11 +552,22 @@ export function MTBDetail() {
                   <span>{leaveAction.pending ? 'Leaving...' : 'Leave'}</span>
                 </button>
               )}
+              {isOwner && (
+                <button
+                  onClick={openOwnerLeave}
+                  className={`flex items-center justify-center gap-2 border border-danger-border text-danger rounded-lg hover:bg-danger-bg transition-colors ${
+                    isMobile ? 'px-3 py-2 text-sm' : 'px-4 py-2'
+                  }`}
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Leave</span>
+                </button>
+              )}
               {/* Site Data Coordinators have no meeting access at all (no
                   meeting session to have history for, from this role) --
                   removed entirely, not just hidden, matching the Meetings
-                  tab removal below. */}
-              {role !== 'site_data_coordinator' && (
+                  tab removal below. A closed board holds no meetings. */}
+              {!isClosed && role !== 'site_data_coordinator' && (
                 <button
                   onClick={async () => {
                     if (!mtb) return;
@@ -431,8 +596,9 @@ export function MTBDetail() {
                 </button>
               )}
               {/* MTB Experts cannot add cases to a board (server-enforced
-                  too, via a RESTRICTIVE RLS policy on mtb_cases). */}
-              {role !== 'mtb_expert' && (
+                  too, via a RESTRICTIVE RLS policy on mtb_cases). A closed
+                  board is read-only. */}
+              {!isClosed && role !== 'mtb_expert' && (
                 <button
                   onClick={addCasesAction.ask}
                   data-tour="mtb-add-case"
@@ -451,7 +617,7 @@ export function MTBDetail() {
         {/* Tab Navigation */}
         <div className="border-b border-border">
           <nav className="-mb-px flex items-center gap-6">
-            {(['cases', 'meetings'] as MTBDetailTab[])
+            {(['cases', 'meetings', 'members'] as MTBDetailTab[])
               // Meeting history/MOM is a separate tab from the Start/Join
               // button above -- both must be independently removed for SDC.
               .filter((tab) => tab !== 'meetings' || role !== 'site_data_coordinator')
@@ -465,7 +631,7 @@ export function MTBDetail() {
                     : 'border-transparent text-text-subtle hover:text-text-muted hover:border-border-strong'
                 }`}
               >
-                {tab === 'cases' ? 'Cases' : 'Meetings'}
+                {tab === 'cases' ? 'Cases' : tab === 'meetings' ? 'Meetings' : 'Members'}
               </button>
             ))}
           </nav>
@@ -492,7 +658,7 @@ export function MTBDetail() {
                   ? 'No cases have been shared to this MTB yet.'
                   : 'Start collaborating by adding your first case to this MTB. Share verified cases with experts to get valuable insights and treatment recommendations.'}
               </p>
-              {role !== 'mtb_expert' && (
+              {!isClosed && role !== 'mtb_expert' && (
                 <button
                   onClick={addCasesAction.ask}
                   className="inline-flex items-center justify-center gap-2 text-on-solid rounded-lg px-4 py-2 font-medium hover:opacity-90 transition-opacity bg-primary-solid"
@@ -516,7 +682,9 @@ export function MTBDetail() {
                   <h3 className="font-medium text-text text-sm line-clamp-1 flex-1 mr-2">
                     {caseItem.caseName}
                   </h3>
-                  {caseItem.ownerId === effectiveOwnerId ? (
+                  {caseItem.ownerDeleted ? (
+                    <span className="px-2 py-0.5 text-xs rounded-full bg-status-processing-bg text-status-processing-text font-medium">Deleted user</span>
+                  ) : caseItem.ownerId === effectiveOwnerId ? (
                     <span className="px-2 py-0.5 text-xs rounded-full bg-status-verified-bg text-status-verified-text font-medium">Owner</span>
                   ) : (
                     <span className="px-2 py-0.5 text-xs rounded-full bg-status-processing-bg text-status-processing-text font-medium">Member</span>
@@ -631,7 +799,11 @@ export function MTBDetail() {
                       {caseItem.createdDate}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap text-sm text-text-muted">
-                      {caseItem.ownerId === effectiveOwnerId ? 'You' : 'Other'}
+                      {caseItem.ownerDeleted
+                        ? 'Deleted user'
+                        : caseItem.ownerId === effectiveOwnerId
+                          ? 'You'
+                          : 'Other'}
                     </td>
                   </tr>
                 ))}
@@ -647,6 +819,7 @@ export function MTBDetail() {
           <MeetingsList
             mtbId={mtb.id}
             mtb={mtb}
+            closed={isClosed}
             onToggleNotification={async (enabled) => {
               if (!mtb || togglingNotification) return;
               setTogglingNotification(true);
@@ -662,6 +835,146 @@ export function MTBDetail() {
             }}
             togglingNotification={togglingNotification}
           />
+        )}
+
+        {activeTab === 'members' && (
+          <div className="bg-surface rounded-xl shadow-sm border border-border overflow-hidden">
+            <div className="p-4 border-b border-border">
+              <h2 className="text-base font-semibold text-text">Board members</h2>
+              <p className="text-xs text-text-muted mt-0.5">
+                {isClosed
+                  ? 'This board is closed; the membership list is read-only.'
+                  : isOwner
+                    ? 'Co-owners have no extra powers. They only decide who takes over if you leave or delete your account.'
+                    : 'Co-owners have no extra powers. They only decide who takes over if the owner leaves or deletes their account.'}
+              </p>
+            </div>
+            {membersLoading ? (
+              <div className="p-8 text-center text-sm text-text-muted">Loading members...</div>
+            ) : membersError ? (
+              <div className="p-8 text-center text-sm text-danger-text">
+                {membersError}{' '}
+                <button onClick={() => void fetchMembers()} className="underline hover:text-danger">
+                  Try again
+                </button>
+              </div>
+            ) : members.length === 0 ? (
+              <div className="p-8 text-center text-sm text-text-muted">No members found.</div>
+            ) : isMobile ? (
+              <div className="divide-y divide-border">
+                {members.map((member) => (
+                  <div key={member.userId} className="p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-text truncate flex items-center gap-1.5">
+                          <span className="truncate">{member.fullName}</span>
+                          {member.isYou && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-bg text-text-muted border border-border font-medium flex-shrink-0">
+                              You
+                            </span>
+                          )}
+                        </p>
+                        {memberMeta(member) && (
+                          <p className="text-xs text-text-muted truncate mt-0.5">{memberMeta(member)}</p>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap justify-end gap-1.5 flex-shrink-0">
+                        {member.isOwner && (
+                          <span className="px-2 py-0.5 text-xs rounded-full bg-status-verified-bg text-status-verified-text font-medium">
+                            Owner
+                          </span>
+                        )}
+                        {member.isCoOwner && (
+                          <span className="px-2 py-0.5 text-xs rounded-full bg-info-bg text-info font-medium">
+                            Co-owner
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {isOwner && !isClosed && !member.isOwner && !member.isYou && (
+                      <button
+                        onClick={() => void handleToggleCoOwner(member)}
+                        disabled={togglingCoOwnerId === member.userId || (!member.isActive && !member.isCoOwner)}
+                        className="w-full px-3 py-1.5 text-sm border border-border rounded-lg text-text hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        {togglingCoOwnerId === member.userId
+                          ? 'Saving...'
+                          : member.isCoOwner
+                            ? 'Remove co-owner'
+                            : 'Make co-owner'}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-border">
+                  <thead className="bg-bg">
+                    <tr>
+                      <th className="px-4 py-3 text-left text-xs font-medium text-text-muted uppercase tracking-wider">Member</th>
+                      <th className="px-4 py-3 text-left text-xs font-medium text-text-muted uppercase tracking-wider">Role</th>
+                      <th className="px-4 py-3 text-left text-xs font-medium text-text-muted uppercase tracking-wider">Joined</th>
+                      {isOwner && !isClosed && (
+                        <th className="px-4 py-3 text-right text-xs font-medium text-text-muted uppercase tracking-wider">Co-owner</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="bg-surface divide-y divide-border">
+                    {members.map((member) => (
+                      <tr key={member.userId}>
+                        <td className="px-4 py-3 text-sm text-text">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium truncate">{member.fullName}</span>
+                            {member.isYou && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-bg text-text-muted border border-border font-medium">
+                                You
+                              </span>
+                            )}
+                            {member.isOwner && (
+                              <span className="px-2 py-0.5 text-xs rounded-full bg-status-verified-bg text-status-verified-text font-medium">
+                                Owner
+                              </span>
+                            )}
+                            {member.isCoOwner && (
+                              <span className="px-2 py-0.5 text-xs rounded-full bg-info-bg text-info font-medium">
+                                Co-owner
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-sm text-text-muted">
+                          {memberMeta(member) || '—'}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap text-sm text-text-muted">
+                          {member.joinedAt ? new Date(member.joinedAt).toLocaleDateString() : '—'}
+                        </td>
+                        {isOwner && !isClosed && (
+                          <td className="px-4 py-3 text-right">
+                            {!member.isOwner && !member.isYou ? (
+                              <button
+                                onClick={() => void handleToggleCoOwner(member)}
+                                disabled={togglingCoOwnerId === member.userId || (!member.isActive && !member.isCoOwner)}
+                                className="px-3 py-1.5 text-xs font-medium border border-border rounded-lg text-text hover:bg-surface-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              >
+                                {togglingCoOwnerId === member.userId
+                                  ? 'Saving...'
+                                  : member.isCoOwner
+                                    ? 'Remove co-owner'
+                                    : 'Make co-owner'}
+                              </button>
+                            ) : (
+                              <span className="text-xs text-text-faint">—</span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -796,6 +1109,128 @@ export function MTBDetail() {
               className="px-4 py-2 bg-danger-solid text-on-solid rounded-lg hover:bg-danger-solid-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {leaveAction.pending ? 'Leaving...' : 'Leave MTB'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Owner handover modal (issue #93): leaving and deleting an account
+          follow the same successor / close rules as the delete flow. */}
+      <Modal
+        isOpen={ownerLeaveOpen}
+        onClose={() => {
+          if (!ownerLeavePending) setOwnerLeaveOpen(false);
+        }}
+        title="Leave board"
+      >
+        <div className="space-y-4">
+          {membersLoading ? (
+            <p className="text-sm text-text-muted">Loading board members...</p>
+          ) : (
+            <>
+              {ownerLeaveMode === 'auto' && activeCoOwners[0] && (
+                <div className="flex items-start gap-3 rounded-lg border border-info-border bg-info-bg p-3">
+                  <Crown className="w-5 h-5 text-info flex-shrink-0 mt-0.5" />
+                  <p className="text-sm text-text">
+                    Ownership will pass to{' '}
+                    <span className="font-medium">{activeCoOwners[0].fullName}</span>, the board's only co-owner.
+                  </p>
+                </div>
+              )}
+
+              {ownerLeaveMode === 'co_owners' && (
+                <div className="space-y-2">
+                  <p className="text-sm text-text-muted">
+                    This board has several co-owners. Pick who takes over, or leave it blank and the co-owner who joined first will become owner.
+                  </p>
+                  <label htmlFor="ownerLeaveSuccessor" className="block text-sm font-medium text-text">
+                    New owner
+                  </label>
+                  <select
+                    id="ownerLeaveSuccessor"
+                    value={ownerLeaveSuccessor}
+                    onChange={(e) => setOwnerLeaveSuccessor(e.target.value)}
+                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface text-text focus:outline-none focus:ring-2 focus:ring-primary"
+                  >
+                    <option value="">Default — {activeCoOwners[0]?.fullName}</option>
+                    {activeCoOwners.map((option) => (
+                      <option key={option.userId} value={option.userId}>
+                        {memberOptionLabel(option)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {ownerLeaveMode === 'members' && (
+                <div className="space-y-2">
+                  <p className="text-sm text-text-muted">
+                    This board has no co-owners. Choose an active member to take over, or leave it blank
+                    {defaultClinicianId
+                      ? ` and ${activeClinicians[0].fullName} (the earliest-joined Clinician member) will become owner.`
+                      : ' and the board will be closed.'}
+                  </p>
+                  <label htmlFor="ownerLeaveSuccessor" className="block text-sm font-medium text-text">
+                    New owner
+                  </label>
+                  <select
+                    id="ownerLeaveSuccessor"
+                    value={ownerLeaveSuccessor}
+                    onChange={(e) => setOwnerLeaveSuccessor(e.target.value)}
+                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface text-text focus:outline-none focus:ring-2 focus:ring-primary"
+                  >
+                    {defaultClinicianId ? (
+                      <option value="">
+                        Default — {activeClinicians[0].fullName} (earliest-joined Clinician member)
+                      </option>
+                    ) : (
+                      <option value="">No choice — close the board</option>
+                    )}
+                    {activeMembers.map((option) => (
+                      <option key={option.userId} value={option.userId}>
+                        {memberOptionLabel(option)}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-text-muted">
+                    You can also make a member a co-owner first from the Members tab; whoever you pick here becomes the new owner either way.
+                  </p>
+                </div>
+              )}
+
+              {ownerLeaveMode === 'close' && (
+                <div className="rounded-lg border border-warning-border bg-warning-bg p-3 text-sm text-warning-text">
+                  No active members remain on this board, so it will be closed. It will have no owner and be kept for legal purposes. Members can still view it, but nothing can be added or changed and no meetings can be held.
+                </div>
+              )}
+
+              {ownerLeaveError && (
+                <p className="text-sm text-danger-text" role="alert">{ownerLeaveError}</p>
+              )}
+
+              <p className="text-xs text-text-muted">
+                Existing cases, opinions and past meetings stay with the board.
+              </p>
+            </>
+          )}
+          <div className="flex justify-end space-x-3 pt-2 border-t border-border">
+            <button
+              onClick={() => setOwnerLeaveOpen(false)}
+              disabled={ownerLeavePending}
+              className="px-4 py-2 border border-border rounded-lg text-text hover:bg-surface-hover transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => void handleOwnerLeave()}
+              disabled={ownerLeavePending || membersLoading}
+              className="px-4 py-2 bg-danger-solid text-on-solid rounded-lg hover:bg-danger-solid-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {ownerLeavePending
+                ? 'Leaving...'
+                : ownerLeaveMode === 'close'
+                  ? 'Close board'
+                  : 'Leave board'}
             </button>
           </div>
         </div>

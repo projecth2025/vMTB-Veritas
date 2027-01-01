@@ -177,7 +177,10 @@ export function ViewCase() {
     document.execCommand('insertText', false, text);
   };
 
-  const isOwner = caseData?.ownerId === effectiveOwnerId;
+  // Issue #93: a deleted/pending owner's cases stay visible but read-only
+  // and the owner is shown as "Deleted user".
+  const ownerDeleted = caseData?.ownerDeleted === true;
+  const isOwner = caseData?.ownerId === effectiveOwnerId && !ownerDeleted;
   // A brand-new case has summaryStatus undefined/'processing' with no summary
   // text yet at all — the null/undefined check alone catches that. An edit
   // that re-triggers summarization instead leaves the OLD summary text in
@@ -209,7 +212,7 @@ export function ViewCase() {
   // shape can't receive the real value even if this check is wrong. This
   // just avoids rendering an empty "Patient" field for a non-owner who'd see
   // null anyway.
-  const showPatientName = isOwner || !fromMTB;
+  const showPatientName = !ownerDeleted && (isOwner || !fromMTB);
   const everVerified = Boolean(caseData?.firstVerifiedAt);
   const activeOpinionMtbId = selectedOpinionMtbId || currentMtbId;
   const showCompactMtbFilter = Boolean(isOwner && opinionMtbs.length > 1);
@@ -744,7 +747,8 @@ export function ViewCase() {
     ? 'Verify the summary before sharing'
     : null;
   const canShareToMtbs = !shareBlockedReason;
-  const addableMtbs = mtbs.filter(m => !opinionMtbs.some(shared => shared.id === m.id));
+  // A closed board is read-only: no case can be added to it.
+  const addableMtbs = mtbs.filter(m => !m.closedAt && !opinionMtbs.some(shared => shared.id === m.id));
 
   const handleRemoveFromMTB = async () => {
     if (!mtbToRemove || !id) return;
@@ -926,6 +930,18 @@ export function ViewCase() {
               })}
             </nav>
           </div>
+
+          {ownerDeleted && (
+            <div className="mb-4 flex items-start gap-3 px-4 py-3 rounded-lg border border-warning-border bg-warning-bg text-warning-text" role="status">
+              <Info className="w-4 h-4 mt-0.5 flex-shrink-0" aria-hidden="true" />
+              <div className="text-sm">
+                <p className="font-medium">This case is read-only</p>
+                <p className="mt-0.5">
+                  The owner's account was deleted. The case stays available for review and discussion, but it can't be edited, verified, regenerated, changed, or added to another board. Opinions and replies are still allowed.
+                </p>
+              </div>
+            </div>
+          )}
 
           {caseData.archivedAt && !archivedNoticeDismissed && (
             <div className="mb-4 flex items-center justify-between gap-4 flex-wrap px-4 py-3 rounded-lg border border-border bg-surface">
@@ -1228,7 +1244,7 @@ export function ViewCase() {
                     <p className="text-xs text-text-subtle">
                       {/* Only the owner can verify, and no verifier is stored — this
                           used to print the *viewer's* email. */}
-                      Verified by <span className="text-text-muted font-medium">{isOwner ? 'you' : 'the case owner'}</span>
+                      Verified by <span className="text-text-muted font-medium">{ownerDeleted ? 'Deleted user' : isOwner ? 'you' : 'the case owner'}</span>
                     </p>
                     <p className="text-xs text-text-subtle mt-0.5">
                       {caseData.createdDate ? new Date(caseData.createdDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : ''}
@@ -1304,7 +1320,9 @@ export function ViewCase() {
                       <ul className="border-t border-border divide-y divide-border">
                         {opinionMtbs.map((sharedMtb) => {
                           const contextMtb = mtbs.find(m => m.id === sharedMtb.id);
-                          const role = contextMtb ? (contextMtb.ownerId === effectiveOwnerId ? 'Owner' : 'Member') : null;
+                          const role = contextMtb
+                            ? (contextMtb.closedAt ? 'Closed' : contextMtb.ownerId === effectiveOwnerId ? 'Owner' : 'Member')
+                            : null;
                           return (
                             <li key={sharedMtb.id} className="flex items-center justify-between gap-4 px-6 py-3">
                               <div className="flex items-center gap-3 min-w-0">
@@ -1312,18 +1330,26 @@ export function ViewCase() {
                                 <span className="text-sm font-medium truncate text-text-muted">{sharedMtb.name}</span>
                                 {role && (
                                   <span className={`px-2 py-0.5 text-xs font-medium rounded-full flex-shrink-0 ${
-                                    role === 'Owner' ? 'bg-success-bg text-success' : 'bg-info-bg text-info-text'
+                                    role === 'Owner'
+                                      ? 'bg-success-bg text-success'
+                                      : role === 'Closed'
+                                        ? 'bg-surface-muted text-text-subtle'
+                                        : 'bg-info-bg text-info-text'
                                   }`}>
                                     {role}
                                   </span>
                                 )}
                               </div>
-                              <button
-                                onClick={() => setMtbToRemove(sharedMtb)}
-                                className="text-sm font-medium text-text-muted hover:text-danger transition-colors flex-shrink-0"
-                              >
-                                Remove
-                              </button>
+                              {contextMtb?.closedAt ? (
+                                <span className="text-xs text-text-faint flex-shrink-0">Closed board</span>
+                              ) : (
+                                <button
+                                  onClick={() => setMtbToRemove(sharedMtb)}
+                                  className="text-sm font-medium text-text-muted hover:text-danger transition-colors flex-shrink-0"
+                                >
+                                  Remove
+                                </button>
+                              )}
                             </li>
                           );
                         })}
@@ -1392,7 +1418,11 @@ export function ViewCase() {
                 </>
               ) : (
                 <div className="bg-surface rounded-xl shadow-sm border border-border p-6 text-center">
-                  <p className="text-sm text-text-muted">No settings available. Only the case owner can manage case settings.</p>
+                  <p className="text-sm text-text-muted">
+                    {ownerDeleted
+                      ? "This case is read-only because the owner's account was deleted."
+                      : 'No settings available. Only the case owner can manage case settings.'}
+                  </p>
                 </div>
               )}
             </div>
@@ -1447,6 +1477,7 @@ export function ViewCase() {
                             currentUserId={user?.id}
                             canReply={canPostOpinions}
                             ownerId={caseData.ownerId}
+                            ownerDeleted={ownerDeleted}
                           />
                         ))}
                       </div>
@@ -1527,7 +1558,7 @@ export function ViewCase() {
                               <p className="text-sm font-semibold text-text leading-snug">{question.text}</p>
                               <div className="flex items-center gap-2 mt-2">
                                 <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-info-bg text-info">Clinical</span>
-                                <span className="text-xs text-text-subtle">Asked by Case Owner</span>
+                                <span className="text-xs text-text-subtle">Asked by {ownerDeleted ? 'Deleted user' : 'Case Owner'}</span>
                               </div>
                             </div>
 
@@ -1545,6 +1576,7 @@ export function ViewCase() {
                                       currentUserId={user?.id}
                                       canReply={canPostOpinions}
                                       ownerId={caseData.ownerId}
+                                      ownerDeleted={ownerDeleted}
                                       compact
                                     />
                                   ))}
@@ -1574,7 +1606,9 @@ export function ViewCase() {
                       <p className="text-sm text-text-subtle">
                         {isOwner
                           ? 'No questions yet. Add questions to guide expert discussions.'
-                          : 'No questions have been added by the case owner yet.'}
+                          : ownerDeleted
+                            ? 'No questions have been added.'
+                            : 'No questions have been added by the case owner yet.'}
                       </p>
                     </div>
                   )}
@@ -1806,7 +1840,7 @@ export function ViewCase() {
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-text truncate">{mtb.name}</p>
                     <p className="text-xs text-text-muted">
-                      {mtb.ownerId === effectiveOwnerId ? 'Owner' : 'Member'} · {mtb.experts} expert{mtb.experts === 1 ? '' : 's'}
+                      {mtb.closedAt ? 'Closed' : mtb.ownerId === effectiveOwnerId ? 'Owner' : 'Member'} · {mtb.experts} expert{mtb.experts === 1 ? '' : 's'}
                     </p>
                   </div>
                 </label>

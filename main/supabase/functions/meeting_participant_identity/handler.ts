@@ -84,19 +84,63 @@ export function createHandler(
     return data as TicketRow;
   }
 
-  /** The authoritative identity for a ticket, read from profiles. */
-  async function loadProfile(userId: string) {
+  /**
+   * Ticket holders must still have an active account: pending deletion,
+   * erased accounts and frozen Site Data Coordinators cannot join or drive a
+   * meeting (issue #93). Returns the profile or the response to send.
+   */
+  async function loadActiveProfile(
+    userId: string,
+  ): Promise<{ profile: Record<string, any> } | { response: Response }> {
     const { data, error } = await supabaseAdmin
       .from("profiles")
-      .select("full_name, profession")
+      .select("full_name, profession, deleted_at, erased_at, role, linked_clinician_id")
       .eq("id", userId)
       .maybeSingle();
 
     if (error) {
       console.error("profile lookup failed:", error.message);
-      return null;
+      return { response: json({ error: "Could not verify account" }, 500) };
     }
-    return data;
+    if (!data) return { response: json({ error: "Profile not found" }, 404) };
+    if (data.deleted_at || data.erased_at) {
+      return { response: json({ error: "Account is not active" }, 403) };
+    }
+    if (data.role === "site_data_coordinator") {
+      const linkedId = data.linked_clinician_id;
+      if (!linkedId) {
+        return { response: json({ error: "Account is not active" }, 403) };
+      }
+      const { data: linked, error: linkedError } = await supabaseAdmin
+        .from("profiles")
+        .select("deleted_at, erased_at")
+        .eq("id", linkedId)
+        .maybeSingle();
+      if (linkedError) {
+        console.error("linked clinician lookup failed:", linkedError.message);
+        return { response: json({ error: "Could not verify account" }, 500) };
+      }
+      if (!linked || linked.deleted_at || linked.erased_at) {
+        return { response: json({ error: "Account is not active" }, 403) };
+      }
+    }
+    return { profile: data };
+  }
+
+  /** Closed boards cannot hold meetings or change meeting state (issue #93). */
+  async function ensureBoardOpen(mtbId: string): Promise<Response | null> {
+    const { data, error } = await supabaseAdmin
+      .from("mtbs")
+      .select("closed_at")
+      .eq("id", mtbId)
+      .maybeSingle();
+    if (error) {
+      console.error("board lookup failed:", error.message);
+      return json({ error: "Could not verify board" }, 500);
+    }
+    if (!data) return json({ error: "Board not found" }, 404);
+    if (data.closed_at) return json({ error: "Board is closed" }, 403);
+    return null;
   }
 
   /**
@@ -154,9 +198,11 @@ export function createHandler(
     if (action === "redeem") {
       const ticket = await loadTicket(body.ticket);
       if (!ticket) return json({ error: "Invalid or expired ticket" }, 401);
-
-      const profile = await loadProfile(ticket.user_id);
-      if (!profile) return json({ error: "Profile not found" }, 404);
+      const closed = await ensureBoardOpen(ticket.mtb_id);
+      if (closed) return closed;
+      const active = await loadActiveProfile(ticket.user_id);
+      if ("response" in active) return active.response;
+      const profile = active.profile;
 
       return json({
         display_name: profile.full_name ?? null,
@@ -171,6 +217,8 @@ export function createHandler(
     if (action === "bind") {
       const ticket = await loadTicket(body.ticket);
       if (!ticket) return json({ error: "Invalid or expired ticket" }, 401);
+      const closed = await ensureBoardOpen(ticket.mtb_id);
+      if (closed) return closed;
 
       const participantId = body.participant_id;
       const meetingSessionId = body.meeting_session_id;
@@ -188,8 +236,9 @@ export function createHandler(
       const loaded = await loadSessionForTicket(meetingSessionId, ticket);
       if ("response" in loaded) return loaded.response;
 
-      const profile = await loadProfile(ticket.user_id);
-      if (!profile) return json({ error: "Profile not found" }, 404);
+      const active = await loadActiveProfile(ticket.user_id);
+      if ("response" in active) return active.response;
+      const profile = active.profile;
 
       // display_name is what the participant chose to show on their tile. It is
       // recorded as-is for analytics and is explicitly NOT used for attribution.
@@ -263,6 +312,10 @@ export function createHandler(
     if (action === "session_sync") {
       const ticket = await loadTicket(body.ticket);
       if (!ticket) return json({ error: "Invalid or expired ticket" }, 401);
+      const closed = await ensureBoardOpen(ticket.mtb_id);
+      if (closed) return closed;
+      const active = await loadActiveProfile(ticket.user_id);
+      if ("response" in active) return active.response;
 
       const { data: existing, error: lookupError } = await supabaseAdmin
         .from("meeting_session_status")
@@ -318,6 +371,10 @@ export function createHandler(
     if (action === "session_heartbeat") {
       const ticket = await loadTicket(body.ticket);
       if (!ticket) return json({ error: "Invalid or expired ticket" }, 401);
+      const closed = await ensureBoardOpen(ticket.mtb_id);
+      if (closed) return closed;
+      const active = await loadActiveProfile(ticket.user_id);
+      if ("response" in active) return active.response;
 
       const loaded = await loadSessionForTicket(body.meeting_session_id, ticket);
       if ("response" in loaded) return loaded.response;
@@ -410,6 +467,10 @@ export function createHandler(
     if (action === "participant_leave") {
       const ticket = await loadTicket(body.ticket);
       if (!ticket) return json({ error: "Invalid or expired ticket" }, 401);
+      const closed = await ensureBoardOpen(ticket.mtb_id);
+      if (closed) return closed;
+      const active = await loadActiveProfile(ticket.user_id);
+      if ("response" in active) return active.response;
 
       const participantId = body.participant_id;
       if (typeof participantId !== "string" || !PARTICIPANT_ID_RE.test(participantId)) {

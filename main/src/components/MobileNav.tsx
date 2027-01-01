@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { Menu, X, LogOut, Settings, MessageSquare, Home, Users, Archive, Compass } from 'lucide-react';
+import { Menu, X, LogOut, Settings, MessageSquare, Home, Users, Archive, Compass, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRolePrefix, roleHomePath } from './RoleRoute';
 import { useOnboarding } from '../context/OnboardingContext';
@@ -181,6 +181,16 @@ export function MobileNav({ onProfileClick, onFeedbackClick }: MobileNavProps) {
           >
             <MessageSquare className="w-5 h-5" />
             <span className="font-medium">Feedback</span>
+          </button>
+          <button
+            onClick={() => {
+              setIsMenuOpen(false);
+              navigate('/delete-account');
+            }}
+            className="flex items-center space-x-3 w-full px-4 py-3 text-left text-danger hover:bg-danger-bg transition-colors"
+          >
+            <Trash2 className="w-5 h-5" />
+            <span className="font-medium">Delete account</span>
           </button>
           {role !== 'mtb_expert' && (
             <>

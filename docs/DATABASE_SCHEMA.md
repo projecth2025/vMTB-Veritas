@@ -11,7 +11,13 @@ columns plus one RPC), and the account-roles migrations applied
 `linked_clinician_id` plus the immutability trigger),
 `20260927_case_opinions_questions_rls.sql`, and
 `20260927_mtbs_mtb_cases_rls.sql` (RLS for the new roles — see "Row Level
-Security" below). This is the single reference
+Security" below), plus the later issue #90/#91/#92 migrations and the three
+issue #93 account-deletion migrations
+(`20270101_issue93_account_identity_and_helpers.sql`,
+`20270102_issue93_board_history_and_handover.sql`,
+`20270103_issue93_account_deletion_and_jobs.sql` — summarised under
+"Account deletion and board handover (issue #93)" below; product rules and
+Edge Function setup: `docs/ACCOUNT_DELETION.md`). This is the single reference
 for what table holds what; nothing here needs to be re-derived from the SQL
 or from app code.
 
@@ -25,19 +31,19 @@ confusion.
 
 | Table / view | Purpose | Key columns |
 |---|---|---|
-| `cases` | Core case record | `case_name`, `patient_name`/`patient_age`/`patient_sex`, `cancer_type`, `summary` (text), `ai_generated_summary` (text, default `''`), `treatment_plan` (text), `summary_status` (CHECK `processing`/`unverified`/`verified`/`failed`, DEFAULT `'processing'` since `20261201_issue68_case_state_machine.sql` — it used to default to `'verified'`; legal transitions between those four are enforced by the `trg_cases_state_transition` trigger, so e.g. `processing → verified` is rejected — see "Case lifecycle state machine" in `docs/CASE_AND_MTB_WORKFLOW.md`), `case_state` (**stored generated column**, `processing`/`failed`/`needs_verification`/`verified` — the one computed state every UI status badge reads; `archived_at` stays a separate flag), `report_status` (default `'not_ready'`, CHECK `not_ready`/`verified`/null), `request_id` (**unique** — the join key to the document-AI pipeline's S3 prefix, see `docs/DOCUMENT_AI_PIPELINE.md`), `owner_id` → `auth.users`, `first_verified_at` (timestamptz, nullable — set **once** on first verification and never cleared; this, not `summary_status`, is what gates tab locking in `ViewCase.tsx`, because `summary_status` cycles back to processing on every regeneration), `summary_regeneration_count` (int, default 0, CHECK `0..5` — the cap on the owner-facing "Regenerate Summary" action), `archived_at` (timestamptz, nullable — set by `archive_case()`, cleared on restore; archived cases have no `mtb_cases` rows, see RPCs below), `content_generation`/`summary_generation` (bigint — bumped by every committed edit / stamped by the run that wrote the summary), `verified_generation` + `verified_snapshot` (jsonb: summary, age, sex, cancer type, notes, verified_at — what MTB members see while newer changes are unverified); see "Edits and pipeline runs" in `docs/DOCUMENT_AI_PIPELINE.md`. `patient_age`/`patient_sex` are **written by the document-AI pipeline**, not by case creation, and are nullable — every read site must handle null. `patient_name` is user-entered only and is **never written by any Lambda**. Non-owner reads should go through `cases_viewer_safe` below, not this table directly (see "Row Level Security"). |
-| `cases_viewer_safe` | **View** (`20260922_cases_patient_name_read_guard.sql`, applied live; redefined by `20261210_issue91_case_tables_rls.sql` for issue #91) — every `cases` column unchanged except `patient_name`, which is `null` unless `owner_id = effective_owner_id()` (so a linked coordinator still sees it), plus the computed `case_state` added by `20261201_issue68_case_state_machine.sql` | `with (security_invoker = false)`, `WHERE public.can_view_case(c.id)`, `grant select ... to authenticated`. Closes the concrete patient-name leak (any non-owner route to a case — a bookmarked `/case/:id` with no `?from=mtb`, browser history, the MTB case list — previously returned `patient_name` unfiltered). Since `20261210_issue91_case_tables_rls.sql` (issue #91) it is also the **only** way an MTB member reads a case row at all, and its rows are scoped by `can_view_case`: that migration gives `cases` owner-only SELECT policies, so a raw read returns a member nothing, while this view — running as its owner, past RLS — returns only rows the caller may see. An unrelated signed-in user gets zero rows; the owner/coordinator, an MTB member of a board the case is shared into, and that board's owner get the row (with `patient_name` masked unless the caller is the effective owner). Switched-over read sites: `CasesContext.getCaseById`/`fetchCaseRow`, `MTBDetail`'s shared-case list, `Reports.tsx`'s member snapshot read. Owner-scoped reads (`refetchCases`, `.eq('owner_id', ...)`) and all writes still go through `cases` directly — this view is read-only and is never written to. |
+| `cases` | Core case record | `case_name`, `patient_name`/`patient_age`/`patient_sex`, `cancer_type`, `summary` (text), `ai_generated_summary` (text, default `''`), `treatment_plan` (text), `summary_status` (CHECK `processing`/`unverified`/`verified`/`failed`, DEFAULT `'processing'` since `20261201_issue68_case_state_machine.sql` — it used to default to `'verified'`; legal transitions between those four are enforced by the `trg_cases_state_transition` trigger, so e.g. `processing → verified` is rejected — see "Case lifecycle state machine" in `docs/CASE_AND_MTB_WORKFLOW.md`), `case_state` (**stored generated column**, `processing`/`failed`/`needs_verification`/`verified` — the one computed state every UI status badge reads; `archived_at` stays a separate flag), `report_status` (default `'not_ready'`, CHECK `not_ready`/`verified`/null), `request_id` (**unique** — the join key to the document-AI pipeline's S3 prefix, see `docs/DOCUMENT_AI_PIPELINE.md`), `owner_id` → `profiles(id)` ON DELETE NO ACTION (repointed from `auth.users` by issue #93), `deleted_with_account_at` (timestamptz, nullable, server-only via `cases_guard_account_deleted_column` — set when the owner ticks "delete my cases"; hidden immediately and hard-deleted on day 30), `first_verified_at` (timestamptz, nullable — set **once** on first verification and never cleared; this, not `summary_status`, is what gates tab locking in `ViewCase.tsx`, because `summary_status` cycles back to processing on every regeneration), `summary_regeneration_count` (int, default 0, CHECK `0..5` — the cap on the owner-facing "Regenerate Summary" action), `archived_at` (timestamptz, nullable — set by `archive_case()`, cleared on restore; archived cases have no `mtb_cases` rows, see RPCs below), `content_generation`/`summary_generation` (bigint — bumped by every committed edit / stamped by the run that wrote the summary), `verified_generation` + `verified_snapshot` (jsonb: summary, age, sex, cancer type, notes, verified_at — what MTB members see while newer changes are unverified); see "Edits and pipeline runs" in `docs/DOCUMENT_AI_PIPELINE.md`. `patient_age`/`patient_sex` are **written by the document-AI pipeline**, not by case creation, and are nullable — every read site must handle null. `patient_name` is user-entered only and is **never written by any Lambda**. Non-owner reads should go through `cases_viewer_safe` below, not this table directly (see "Row Level Security"). Issue #93 makes a kept case whose owner is deleted/inactive **read-only** (`can_edit_case` requires an active effective owner; `deleted_with_account_at IS NULL`), hides ticked cases from all reads, and clears `patient_name` on day 30. |
+| `cases_viewer_safe` | **View** (`20260922_cases_patient_name_read_guard.sql`, applied live; redefined by `20261210_issue91_case_tables_rls.sql` for issue #91 and again by `20270101_issue93_account_identity_and_helpers.sql`) — every `cases` column unchanged except `patient_name`, which is `null` unless `owner_id = effective_owner_id()` **and the owner account is active** (so a linked coordinator still sees it, and it is masked immediately for everyone once an owner starts deletion/erases), plus the computed `case_state` (`20261201_issue68_case_state_machine.sql`) and `owner_deleted` (issue #93: `not is_account_active(c.owner_id)`, used by the UI for "Deleted user"/read-only) | `with (security_invoker = false)`, `WHERE public.can_view_case(c.id)`, `grant select ... to authenticated`. Closes the concrete patient-name leak (any non-owner route to a case — a bookmarked `/case/:id` with no `?from=mtb`, browser history, the MTB case list — previously returned `patient_name` unfiltered). Since `20261210_issue91_case_tables_rls.sql` (issue #91) it is also the **only** way an MTB member reads a case row at all, and its rows are scoped by `can_view_case`: that migration gives `cases` owner-only SELECT policies, so a raw read returns a member nothing, while this view — running as its owner, past RLS — returns only rows the caller may see. An unrelated signed-in user gets zero rows; the owner/coordinator, an MTB member of a board the case is shared into, and that board's owner get the row (with `patient_name` masked unless the caller is the effective owner). Switched-over read sites: `CasesContext.getCaseById`/`fetchCaseRow`, `MTBDetail`'s shared-case list, `Reports.tsx`'s member snapshot read. Owner-scoped reads (`refetchCases`, `.eq('owner_id', ...)`) and all writes still go through `cases` directly — this view is read-only and is never written to. |
 | `case_documents` | Metadata for uploaded clinical files — maintained by `commit_case_edits` (uploads insert, removals soft-delete) | `file_name`, `size`, `type`, `storage_path` (the S3 key under `uploads/{request_id}/data/`), `document_name` (set by a BEFORE INSERT trigger), `added_generation`, `deleted_generation`/`deleted_at`/`deleted_by`, `deleted_s3_key` (where the materializer moved the file), `anonymized_generation` (issue #72: case generation at which this document's `ANO_` PDF was last confirmed published; NULL = never anonymized or a `.txt` doc; written only by the `pipeline_*` RPCs/backfill, read by `VMTB-GET-REPORTS`). CHECK `case_documents_deleted_pair_check`: `(deleted_at IS NULL) = (deleted_generation IS NULL)`. A removed name can be re-added as a new row |
 | `case_pipeline_runs` | One row per document-edit/regenerate/retry pipeline run (`20260918_case_pipeline_runs.sql`) | `id` (= the client save's session id, idempotency key), `case_id`, `generation` (unique per case), `kind` (initial/edit/regenerate/retry), `status` (pending/running/completed/failed/superseded), `materialize_done`/`anonymize_done`/`summary_done`, `has_uploads`/`upload_files`, `error_code`/`error`, `created_by` |
 | `case_additional_documents` | The free-text "case explanation" typed at creation — content lives directly in Postgres, no S3 involved | `document_title`, `document_data`; `UNIQUE(case_id)` (`one_document_per_case`) |
 | `case_questions` | Owner-authored "questions for experts" | `question_text` |
-| `case_opinions` | Threaded discussion (opinions, question answers, replies) | `opinion_text`, `question_id` (nullable), `parent_id` (nullable, self-referential — replies), `mtb_id` (nullable — scopes the opinion/answer to one MTB) |
+| `case_opinions` | Threaded discussion (opinions, question answers, replies) | `opinion_text`, `question_id` (nullable), `parent_id` (nullable, self-referential — replies), `mtb_id` (nullable — scopes the opinion/answer to one MTB); `user_id` now points at `profiles(id)` ON DELETE NO ACTION (issue #93), so opinions survive account deletion and show "Deleted user" |
 | `opinion_answers` | A second answers table — **appears unused**; no app code found that reads or writes it (see Known issues) | `opinion_id`, `question_id`, `answer_text` |
 | `case_follow_ups` | Free-text follow-up notes, distinct from the structured `case_treatment_followups` below | `follow_up`, `created_by` |
 | `case_treatment_plans` | Structured MTB treatment-plan record, one per case | `vmtb_discussion_date`, `participants[]`, consensus/evidence fields (`amp_level_of_evidence`, `escat_level`, …), implementation tracking (`is_treatment_implemented`, dates, `non_implementation_reason` — CHECK enforces the reason is set iff not implemented); `UNIQUE(case_id)` |
 | `case_treatment_followups` | Longitudinal follow-up entries against a treatment plan | `treatment_plan_id` → `case_treatment_plans`, `followup_date`, `disease_progression_date`, `current_patient_status` (CHECK: `Alive`/`Deceased`), `discontinuation_or_ltfu_reason` |
-| `mtbs` | MTB boards | `name` (**globally unique**), `owner_id`, `join_code` (unique), `notification_enabled` (default `true` — gates the WhatsApp "meeting started" notification) |
-| `mtb_members` | Membership join table | `UNIQUE(mtb_id, user_id)`; written only by the MTB owner or by the `join_mtb_by_code()` / `leave_mtb()` RPCs (issue #92) |
+| `mtbs` | MTB boards | `name` (**globally unique**), `owner_id` (→ `profiles(id)`, nullable when the board is closed, issue #93), `join_code` (unique), `notification_enabled` (default `true` — gates the WhatsApp "meeting started" notification), `closed_at` (timestamptz, nullable — set when the owner left/deleted with no eligible successor; closed boards are read-only and closed boards have no owner) |
+| `mtb_members` | Membership join table | `UNIQUE(mtb_id, user_id)`; `is_co_owner` (boolean, default false — co-owner flag, no extra powers, first in line for handover, issue #93); `user_id` → `profiles(id)` ON DELETE NO ACTION; written only by the MTB owner or by the `join_mtb_by_code()` / `leave_mtb()` / `set_mtb_co_owner()` RPCs (issue #92/#93); board owners are never members |
 | `mtb_cases` | Case-sharing join table | `UNIQUE(mtb_id, case_id)` |
 | `mtb_meeting_stats` | **View**, not a table — aggregates `meeting_sessions` per MTB | total/completed meetings, avg/total duration, avg/peak participants |
 | `meeting_session_status` | **View**, not a table — the single definition of "is this meeting live?" (issue #67, `20261128_issue67_meeting_session_liveness.sql`) | `meeting_sessions.*` + `effective_status` (`live`/`stale`/`ended`) from one 3-minute heartbeat cut-off; every reader uses it instead of re-deriving liveness — see `docs/MEETING_TRANSCRIPTION_PIPELINE.md` |
@@ -45,13 +51,22 @@ confusion.
 | `meeting_participants` | Per-participant attendance within a session | `meeting_session_id` → `meeting_sessions`, `participant_id`, `display_name`, `joined_at`/`left_at`, `last_heartbeat` (30 s heartbeat, refreshed server-side by the Edge Function's `session_heartbeat` action since issue #92 — issue #67), `duration_seconds`, `left_reason` |
 | `meeting_transcripts` | One row per transcribed meeting — see `docs/MEETING_TRANSCRIPTION_PIPELINE.md` | keyed by `meeting_id` (**the opaque JVB/Jicofo session id — NOT `meeting_sessions.id` and NOT `mtb_id`**), `mtb_id` nullable FK (written NULL by the proxy; lazily auto-linked by the `get_mtb_transcripts` RPC — not yet applied live, see RPCs below), `status` (`PENDING`→`PROCESSING`→`COMPLETED`/`FAILED`), `claimed_at`/`attempts` (claim lease + attempt cap — `20261125_meeting_transcript_lease.sql`), `transcript_object_key` (GCS path), `mom` (JSONB minutes-of-meeting) |
 | `meeting_transcript_segments` | Individual FINAL transcript segments | `meeting_id` → `meeting_transcripts`, `participant_id`, `start_time`/`end_time`, `text`, `provider`; in the `supabase_realtime` publication for a future live-transcript UI |
-| `profiles` | User profile, PK = `auth.users.id` | `full_name`, `profession`, `hospital`, `whatsapp_number`, `whatsapp_opt_in`, `whatsapp_verified` (server-set only, by the `verify_whatsapp_otp` Edge Function — also what `AuthContext` now reads to decide whether a signed-in session's registration is actually complete, see "Google OAuth" in `docs/AUTH_AND_NOTIFICATIONS.md`), `role` (text, `NOT NULL DEFAULT 'clinician'`, CHECK `clinician`/`site_data_coordinator`/`mtb_expert` — `20260927_profiles_access_role.sql`), `linked_clinician_id` (uuid → `profiles.id`, CHECK required iff `role = 'site_data_coordinator'`, and CHECK `<> id`; a `BEFORE UPDATE` trigger, `trg_profiles_role_immutable` / `enforce_profile_role_immutable()`, locks both `role` and `linked_clinician_id` forever once `whatsapp_verified` is true — see "Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md` and "WhatsApp OTP" in `docs/AUTH_AND_NOTIFICATIONS.md`), `avatar_key`, `theme_preference` (nullable text, CHECK `light`/`dark`/`system`; **NULL = never chosen → the app shows light**; column applied live as migration `20260918105458`; see "Theme" in `docs/AUTH_AND_NOTIFICATIONS.md`), `onboarding_seen` (jsonb, default `{}` — walkthrough parts finished or closed, `{"<part>": "<timestamp>"}`), `onboarding_ended_at` (timestamptz, nullable — walkthrough over: stopped, all parts seen, or the account predates it; `20260918_profiles_onboarding.sql` backfilled every existing row). TEMPORARY (testing, `20260919_onboarding_test_restart.sql`): `onboarding_test_restart` (bool, default false — restart the walkthrough on every new login) and `onboarding_test_reset_for` (timestamptz — the sign-in it last restarted for). See "Onboarding walkthrough" in `docs/CASE_AND_MTB_WORKFLOW.md`. |
-| `feedback` | User feedback submissions | `content`, `status` (CHECK: `pending`/`reviewed`/`resolved`/`dismissed` — **reserved: only `pending` is ever written, by the insert default; see "Columns nothing writes" in `docs/LEGACY_AND_KNOWN_ISSUES.md`**) |
+| `profiles` | User profile, PK = `id` (the account identity anchor; the old FK to `auth.users` is **dropped** by issue #93 so the scrubbed row survives sign-in-account deletion) | `full_name`, `profession`, `hospital`, `whatsapp_number`, `whatsapp_opt_in`, `whatsapp_verified` (server-set only, by the `verify_whatsapp_otp` Edge Function — also what `AuthContext` now reads to decide whether a signed-in session's registration is actually complete, see "Google OAuth" in `docs/AUTH_AND_NOTIFICATIONS.md`), `role` (text, `NOT NULL DEFAULT 'clinician'`, CHECK `clinician`/`site_data_coordinator`/`mtb_expert` — `20260927_profiles_access_role.sql`), `linked_clinician_id` (uuid → `profiles.id`, CHECK required iff `role = 'site_data_coordinator'`, and CHECK `<> id`; a `BEFORE UPDATE` trigger, `trg_profiles_role_immutable` / `enforce_profile_role_immutable()`, locks both `role` and `linked_clinician_id` forever once `whatsapp_verified` is true — see "Account roles" in `docs/CASE_AND_MTB_WORKFLOW.md` and "WhatsApp OTP" in `docs/AUTH_AND_NOTIFICATIONS.md`), `avatar_key`, `theme_preference` (nullable text, CHECK `light`/`dark`/`system`; **NULL = never chosen → the app shows light**; column applied live as migration `20260918105458`; see "Theme" in `docs/AUTH_AND_NOTIFICATIONS.md`), `onboarding_seen` (jsonb, default `{}` — walkthrough parts finished or closed, `{"<part>": "<timestamp>"}`), `onboarding_ended_at` (timestamptz, nullable — walkthrough over: stopped, all parts seen, or the account predates it; `20260918_profiles_onboarding.sql` backfilled every existing row), **issue #93:** `deleted_at` (pending deletion; set immediately, restored to NULL within 30 days) and `erased_at` (set on day 30, profile row scrubbed to `full_name = 'Deleted user'` and kept as the FK anchor). TEMPORARY (testing, `20260919_onboarding_test_restart.sql`): `onboarding_test_restart` (bool, default false — restart the walkthrough on every new login) and `onboarding_test_reset_for` (timestamptz — the sign-in it last restarted for). See "Onboarding walkthrough" in `docs/CASE_AND_MTB_WORKFLOW.md`. |
+| `feedback` | User feedback submissions | `content`, `status` (CHECK: `pending`/`reviewed`/`resolved`/`dismissed` — **reserved: only `pending` is ever written, by the insert default; see "Columns nothing writes" in `docs/LEGACY_AND_KNOWN_ISSUES.md`**); `user_id` → `profiles(id)` (issue #93) |
 | `whatsapp_otps` | OTP records backing the WhatsApp OTP Edge Functions | `phone`, `otp_hash` (never the raw code), `purpose` (which flow the code was for), `expires_at`, `verified`, `attempts`/`max_attempts` |
 | `speech_transcriptions` | Backs the **legacy voice-dictation pipeline** (`voiceTranscriptionService.ts`) | **Not present in either migration file** — it must have been created directly against the live database (dashboard, or a migration never committed here), so its schema isn't visible in this repo. Treat as untracked; don't assume its columns without checking the live project. Its `source` CHECK constraint (`speech_transcriptions_source_check`) is the one piece now managed by a tracked migration (`20260916_case_archive_and_feedback_voice.sql`): `step2`, `general_opinion`, `question`, `answer`, `reply`, `feedback`. Its `status` CHECK allows six values but only `pending`/`completed`/`failed` are ever written — see "Do not touch: legacy voice-dictation pipeline" in `docs/LEGACY_AND_KNOWN_ISSUES.md`. |
 | `case_document_redactions` | Manual anonymization editor — one row per redaction region, automated or manual (`20260914_manual_redaction_editor.sql`) | keyed by `(case_id, request_id, document_name)`, not `case_documents.id`; `page_number` (**0-indexed** — the `N` in `page_N.png`, so the first page is `0`; the same number `VMTB-GET-ORIGINALS-V2` returns for each original page, so any UI that counts pages from 1 must translate), `bbox` (JSONB, normalized `[0,1]`), `category`/`confidence` (null for manual), `style` (CHECK: `blur`/`whiteout`/`blackout`), `source` (CHECK: `automated_text`/`automated_visual`/`manual`), `is_active`, `removed_at`/`removed_by` (soft-delete, audit trail; CHECK `case_document_redactions_active_removed_at_check`: `is_active = (removed_at IS NULL)` — issue #72, so an inactive row always carries its removal timestamp) |
 | `case_document_versions` | Manual anonymization editor — version history for a document's regenerated PDF | `version`, `s3_key` (current version points at the canonical `data/` key; superseded ones point at their archived `versions/` key), `redaction_id` → `case_document_redactions` (null for the original automated version), `UNIQUE(case_id, document_name, version)` |
 | `case_document_retention` | Manual anonymization editor — tracks the 30-day S3 Lifecycle clock on retained originals | `PRIMARY KEY (case_id, document_name)`, `originals_retained_at` (re-stamped on every fresh write, not just the first) |
+| `mtb_board_history` | **Private** append-only board ownership/membership log (issue #93, `20270102_…`) | `mtb_id`, `user_id`, `event` (`owner_added`/`owner_removed`/`board_closed`/`board_reopened`/`member_joined`/`member_left`/`co_owner_granted`/`co_owner_revoked`), `actor_user_id`, `occurred_at`, `request_id` (tagged for deletion-caused events so restore can roll them back), `details` jsonb; RLS on, no client policies, `service_role` only |
+| `account_deletion_requests` | **Private** per-account deletion workflow row (issue #93, `20270103_…`) | `user_id` → `profiles`, `status` (`pending`/`restored`/`erased`), `requested_at`, `restore_deadline_at`, `restored_at`, `erased_at`, `delete_owned_cases`, `legal_retain_until`, `s3_purge_payload` jsonb, `profile_snapshot`/`identity_snapshot` jsonb, `auth_cleanup_done`/`s3_cleanup_done`, `last_error`; unique one pending request per user |
+| `account_deletion_verifications` | **Private** single-use verification proofs minted after WhatsApp OTP / fresh Google sign-in | `user_id`, `method` (`whatsapp_otp`/`google`), `proof_hash` (unique SHA-256), `created_at`, `expires_at` (10 min), `consumed_at`, `request_id` |
+| `account_deletion_participant_snapshots` | **Private** snapshot of past-meeting participant names for restore | `request_id`, `participant_row_id` → `meeting_participants` ON DELETE CASCADE, previous display/verified names and profession |
+| `account_deletion_boards` | **Private** per-board membership/ownership handover record for restore + legal copy | `request_id`, `mtb_id`, `was_owner`/`was_member`, previous membership (`joined_at`, `is_co_owner`), `successor_user_id` + successor's previous membership, `board_closed` |
+| `account_legal_records` | **Private** 5-year legal record of an erased doctor (no patient names) | `user_id`, `request_id` unique, `identity` jsonb (name, profession, hospital, role, phone, email), `requested_at`, `erased_at`, `retain_until` |
+| `account_legal_board_history` | **Private** 5-year legal copy of board history for the erased doctor | `legal_record_id` → `account_legal_records` CASCADE, `user_id`, `mtb_id`, `board_name`, `event`, `history_user_id`, `actor_user_id`, `occurred_at`, `request_id`, `details`, `retain_until` |
+| `account_legal_opinions` | **Private** 5-year legal copy of opinions/replies (deleted doctor's + all authors on ticked-for-deletion cases) | `legal_record_id`, `user_id`, `author_user_id`, `author_identity` jsonb, `case_code`, `mtb_id`, `board_name`, `opinion_id`, `parent_opinion_id`, `opinion_text`, `posted_at`, `is_reply`, `is_from_deleted_case`, `retain_until` |
+| `account_legal_events` | **Private** audit log of deletion steps | `user_id`, `request_id`, `event` (`requested`/`restored`/`erased`), `occurred_at`, `retain_until` |
 
 ## Row Level Security — what's actually enforced
 
@@ -76,7 +91,14 @@ lock-down. **Issue #91 adds the seven case tables** — `cases`,
 waits on issue #90 moving the three pipeline Lambdas to the service-role
 key. The per-table policy detail is in the bullet list below; until that
 migration is applied, those seven still describe the live database, where
-they are wide open.
+they are wide open. **Issue #93** (three migrations, also written but not yet
+applied) builds on that RLS foundation: it enables/policy-tightens
+`profiles`, `cases`, board/case/opinion/meeting tables so inactive accounts
+(pending/erased/frozen) can read or write nothing, adds active-account rules
+on `feedback` and `speech_transcriptions`, and creates the private
+account-deletion/legal tables with RLS on and **no policies** (service role
+only). Its full RLS/helper breakdown is under "Account deletion and board
+handover (issue #93)" and "Where enforcement stands" below.
 
 One column-level exception exists on `cases` (issue #68): `UPDATE` on the
 table was revoked from `anon`/`authenticated` and re-granted only on the
@@ -146,7 +168,13 @@ yet applied):**
   policy. The `profiles_*_own` policies exist only live: the tracked baseline
   migration (`20260801155807_remote_schema.sql`) has just the four older
   `Users can …` policies, so the repo has drifted from the live database
-  here.
+  here. **Issue #93 replaces all of these** (pending application): the
+  view-all policy is dropped so a deleted/pending profile's identity is not
+  readable by others, leaving `profiles_select_own` (`id = auth.uid()` AND
+  `is_account_active(id)`), `profiles_insert_own` and `profiles_update_own`
+  (both gated the same way; DELETE revoked from `authenticated` and all of
+  `anon` revoked). Identity/account columns are also server-only via
+  `profiles_guard_identity_columns`.
 - `cases`, `case_documents`, `case_additional_documents`, `case_follow_ups`,
   `case_treatment_plans`, `case_treatment_followups`, `opinion_answers` —
   enabled by `20261210_issue91_case_tables_rls.sql` (issue #91). **In the
@@ -337,10 +365,25 @@ SECURITY`", which is no longer the whole story):
   (#99); both still wait for the Lambda redeploy before the migrations are
   applied. Note that merely enabling RLS was never enough for `cases`: its
   dormant read policy is `USING (true)`, so #91 replaces the policies first
-  and enables second, in the same file.
-- **Still open afterwards:** `whatsapp_otps`, and the blanket `anon` grants
-  on all of them. `feedback` and the meeting-transcript tables have scoped
-  policies that do apply but were not part of the 2026-09-29 check above.
+  and enables second, in the same file. **Issue #93** (three migrations,
+  pending) also rewrites the policies/helpers listed under "Account deletion
+  and board handover (issue #93)" — apply after #91/#92 as its header says.
+- **Issue #93 private tables:** `mtb_board_history`,
+  `account_deletion_requests`, `account_deletion_verifications`,
+  `account_deletion_participant_snapshots`, `account_deletion_boards`,
+  `account_legal_records`, `account_legal_board_history`,
+  `account_legal_opinions`, `account_legal_events` — RLS enabled, **no
+  policies**, grants revoked from `PUBLIC`/`anon`/`authenticated` and given
+  to `service_role` only. They are never reachable through the API; the
+  Edge Function and `SECURITY DEFINER` RPCs access them.
+- **Still open afterwards:** `whatsapp_otps` (no RLS, fully open via the
+  blanket grants; issue #93 only makes OTP Edge Function actions require a
+  caller JWT for `delete_account`), and the blanket `anon` grants on most
+  tables. Issue #93 revokes `anon` on `profiles`, `mtbs`, `feedback`,
+  `speech_transcriptions` and the private tables, but does not remove the
+  baseline blanket grants elsewhere. `feedback` and the meeting-transcript
+  tables have scoped policies that do apply but were not part of the
+  2026-09-29 check above.
 
 For the remaining tables that already have policies defined (dead code,
 ready to activate), enforcement is a plain `ALTER TABLE <table> ENABLE ROW
@@ -464,6 +507,36 @@ Two constraints that decide what a subscription can actually do:
   See `docs/AUTH_AND_NOTIFICATIONS.md` for what each notification Edge
   Function does.
 
+**Issue #93 triggers:**
+
+- `trg_mtb_board_history_on_mtbs` / `mtb_history_on_mtbs()` and
+  `trg_mtb_board_history_on_members` / `mtb_history_on_members()` — after
+  insert/update/delete on `mtbs`/`mtb_members`, append `owner_added`/
+  `owner_removed`/`board_closed`/`board_reopened` and `member_joined`/
+  `member_left`/`co_owner_granted`/`co_owner_revoked` to `mtb_board_history`,
+  tagged with `app.account_deletion_request_id` when a deletion caused them
+  (`app.suppress_board_history = 'on'` during restore).
+- `trg_mtb_cases_guard_closed_board` / `mtb_cases_guard_closed_board()` —
+  `BEFORE INSERT OR UPDATE ON mtb_cases`: raises `BOARD_CLOSED` when the
+  target board has `closed_at` set or no owner.
+- `trg_cases_guard_account_deleted_column` /
+  `cases_guard_account_deleted_column()` — client INSERT/UPDATE cannot set
+  `cases.deleted_with_account_at`.
+- `trg_profiles_guard_identity_columns` / `profiles_guard_identity_columns()`
+  — client INSERT/UPDATE cannot write `role`, `linked_clinician_id`,
+  `whatsapp_verified`, `whatsapp_number`, `deleted_at`, `erased_at`;
+  `enforce_profile_role_immutable` is updated to allow the account deletion
+  path (`app.account_deletion = 'on'` / `erased_at` set) to clear/restore
+  those fields.
+
+**Issue #93 scheduler:** guarded `pg_cron` schedules
+`issue93_account_deletion_daily` (`15 2 * * *`, calls
+`account_deletion_daily_job()` → `net.http_post` to the `delete_account`
+Edge Function's `run_due_jobs` action with URL/secret read from Supabase
+Vault) and `issue93_legal_record_purge` (`45 2 * * *`, calls
+`purge_expired_legal_records()` directly). See `docs/ACCOUNT_DELETION.md`
+for Vault/Edge env setup and on-demand test payloads.
+
 ## RPCs
 
 **Meeting-transcript status machine** — all `SECURITY DEFINER`, defined in
@@ -549,6 +622,121 @@ caller only: if their profile has `onboarding_test_restart` and
 `onboarding_seen` / `onboarding_ended_at` and records the sign-in. Definer only
 to read the caller's own `last_sign_in_at`. Granted to `authenticated`; revoked
 from `anon`.
+
+**Issue #93 account deletion and board handover RPCs** — see the dedicated
+section above for the full list, rules and grants. Summary:
+`account_deletion_preflight(uuid)`, `begin_account_deletion(uuid, text,
+boolean, jsonb)`, `restore_account(uuid)`, `erase_account(uuid, timestamptz,
+boolean)`, `mark_erasure_external_done(uuid, boolean, boolean, text)`,
+`list_due_account_erasures(timestamptz)`, `purge_expired_legal_records(
+timestamptz)` and `account_deletion_daily_job()` are `SECURITY DEFINER`,
+revoked from `PUBLIC`/`anon`/`authenticated` and granted to `service_role`
+only; `get_my_account_status()` and `get_mtb_members(uuid)` are granted to
+`authenticated`; `set_mtb_co_owner(uuid, uuid, boolean)` and
+`leave_mtb(uuid, uuid)` (old 1-arg overload dropped) are granted to
+`authenticated`.
+
+## Account deletion and board handover (issue #93)
+
+Three paired migrations (rollbacks in `main/supabase/rollbacks/`, apply
+rollbacks 3 → 2 → 1):
+
+1. **`20270101_issue93_account_identity_and_helpers.sql`**
+   - Lifecycle columns: `profiles.deleted_at` / `erased_at`,
+     `cases.deleted_with_account_at`, `mtbs.closed_at`,
+     `mtb_members.is_co_owner`.
+   - **FK repointing:** `profiles.id` FK to `auth.users` dropped; all user
+     FKs (`cases.owner_id`, `mtbs.owner_id`, `case_opinions.user_id`,
+     `mtb_members.user_id`, `feedback.user_id`,
+     `speech_transcriptions.user_id`, `case_follow_ups.created_by`,
+     `case_document_redactions.{created_by,removed_by}`,
+     `case_document_versions.created_by`,
+     `meeting_join_tickets.user_id`, `meeting_participants.user_id`) now
+     reference `profiles(id)` ON DELETE NO ACTION — deleting an auth user
+     no longer cascades through dependent rows.
+   - **Helpers** (`SECURITY DEFINER`, policy-callable where noted):
+     `is_account_active(uuid DEFAULT auth.uid())` (profile exists, not
+     Pending/erased, coordinator's clinician active), `is_account_frozen(uuid
+     DEFAULT auth.uid())`, `profile_self_write_allowed(uuid)`,
+     `effective_owner_id()` (now NULL for inactive/frozen accounts),
+     `is_mtb_member(uuid)` (active-only), `is_mtb_owner(uuid)` (active,
+     open board, effective owner), `can_edit_case(uuid)` (active effective
+     owner, case not ticked), `can_view_case(uuid)` (active caller; owner or
+     member/owner of an open/closed board the case is shared into; hidden
+     ticked cases invisible), `get_deleted_account_ids(uuid[])`.
+   - **Data access:** `profiles` RLS rewritten own-row active-only (above);
+     `cases` owner policies use `effective_owner_id()` and exclude ticked
+     cases; case/board/opinion/meeting policies updated to the new helpers
+     and closed-board checks; `cases_viewer_safe` redefined with active-owner
+     name mask + `owner_deleted`; case/board RPCs (`archive_case`,
+     `restore_case`, `get_case_run_state`, etc.) updated for active-account
+     and read-only deleted-owner cases; `get_my_account_status()` and
+     `get_mtb_members(uuid)` added (the latter returns `is_active` and shows
+     inactive/missing profiles as "Deleted user").
+   - **Server-owned columns:** `cases_guard_account_deleted_column`,
+     `profiles_guard_identity_columns`, `enforce_profile_role_immutable`
+     updated.
+
+2. **`20270102_issue93_board_history_and_handover.sql`**
+   - `mtb_board_history` private table + history triggers/seed from existing
+     owners/memberships.
+   - Closed-board trigger on `mtb_cases`; `join_mtb_by_code`,
+     `create_case_with_initial_run`, `get_mtb_transcripts`,
+     `link_transcript_to_mtb`, `create_meeting_join_ticket` and opinion RLS
+     refuse closed boards/inactive callers.
+   - `_handover_mtb(mtb_id, owner_id, successor_id)` (internal):
+     co-owner/member successor rules; closes board when none
+     (`owner_id = NULL, closed_at = now()`); snapshots previous membership.
+   - `set_mtb_co_owner(p_mtb_id, p_user_id, p_is_co_owner)` (void; owner
+     only; active members only; closed board `BOARD_CLOSED`; rejects owner).
+   - `leave_mtb(p_mtb_id, p_successor_user_id DEFAULT NULL)` (old 1-arg
+     dropped) returns `{ok, role, outcome, successor_user_id,
+     successor_was_co_owner}` with outcomes `handover`/`closed`/`left`/
+     `not_member`/`not_found`/`already_closed`; raises `BOARD_CLOSED` /
+     `INVALID_SUCCESSOR`.
+
+3. **`20270103_issue93_account_deletion_and_jobs.sql`**
+   - Private tables listed in the table reference above; all RLS on,
+     no policies, `service_role` only.
+   - `account_deletion_preflight(p_user_id uuid)` returns blockers
+     (`CASE_PROCESSING`, `LIVE_MEETING`, `LIVE_BOARD_MEETING`,
+     `ALREADY_PENDING`, `ACCOUNT_ERASED`, `NO_ACCOUNT`) or `{ok: true,
+     cases, boards, ...}`; expires stale runs/meeting sessions first.
+   - `begin_account_deletion(p_user_id uuid, p_proof_hash text,
+     p_delete_owned_cases boolean DEFAULT false, p_board_successors jsonb
+     DEFAULT '{}')`: consumes the 10-min single-use proof; sets
+     `profiles.deleted_at`; hides ticked cases immediately; transfers/closes
+     owned boards via `_handover_mtb` (recording each in
+     `account_deletion_boards`); removes memberships; scrubs participant
+     names (snapshot in `account_deletion_participant_snapshots`); builds
+     `s3_purge_payload`; records the `requested` legal event.
+   - `restore_account(p_user_id uuid)` reverses the above within the 30-day
+     window (profile snapshot, ticked cases, boards/memberships/co-owner
+     flags, participant names, removes deletion-tagged board history) and
+     marks the request `restored`; returns `NO_PENDING_DELETION` /
+     `RESTORE_EXPIRED`.
+   - `erase_account(p_request_id uuid, p_now timestamptz DEFAULT now(),
+     p_force boolean DEFAULT false)`: copies the 5-year legal record, deletes
+     ticked cases + their child rows, nulls `patient_name` on kept cases,
+     deletes `feedback`, `speech_transcriptions`, `meeting_join_tickets`,
+     verification/snapshot rows and pending OTPs, scrubs the profile to
+     `Deleted user` + sets `erased_at`; idempotent.
+   - `mark_erasure_external_done(request_id, auth_cleanup_done,
+     s3_cleanup_done, last_error)`, `list_due_account_erasures(now)`,
+     `purge_expired_legal_records(now)` (deletes legal rows past
+     `retain_until`), `account_deletion_daily_job()`.
+   - `feedback` and `speech_transcriptions` RLS policies gated on
+     `is_account_active()` and `anon` revoked; `pg_cron` schedules installed
+     in a guarded block.
+   - **RLS note:** `cases` (issue #91's owner policies are superseded by
+     #93's active/effective-owner/ticked checks), `case_opinions` SELECT/
+     INSERT/UPDATE policies, and the meeting/board policies all require an
+     active account; a pending-deletion or frozen account reads/writes
+     nothing.
+
+Full product rules, Edge Function contract, S3 purge payload and deployment
+steps: **`docs/ACCOUNT_DELETION.md`**. Paired rollbacks:
+`main/supabase/rollbacks/2027010{1,2,3}_issue93_*_rollback.sql`.
 
 ## Known issue: a live secret is committed in the baseline migration
 

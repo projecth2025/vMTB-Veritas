@@ -1,6 +1,6 @@
 import { ReactNode, useState, useRef, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { LogOut, MessageSquare, Settings, ChevronDown, Bell, Upload, Archive, Compass, Sun, Moon, Monitor } from 'lucide-react';
+import { LogOut, MessageSquare, Settings, ChevronDown, Bell, Upload, Archive, Compass, Sun, Moon, Monitor, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRolePrefix, roleHomePath } from './RoleRoute';
 import { useTheme } from '../context/ThemeContext';
@@ -402,6 +402,16 @@ export function Layout({ children, wide = false }: LayoutProps) {
                       <MessageSquare className="w-4 h-4" />
                       <span>Feedback</span>
                     </button>
+                    <button
+                      onClick={() => {
+                        dialog.closeIfOpen('menu');
+                        navigate('/delete-account');
+                      }}
+                      className="flex items-center space-x-3 w-full px-4 py-2.5 text-sm text-danger hover:bg-danger-bg transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Delete account</span>
+                    </button>
                     {/* Both point at My Cases, which doesn't exist for the
                         single-page MTB Expert role -- omitted rather than
                         navigating somewhere that isn't theirs. */}
@@ -664,7 +674,18 @@ export function Layout({ children, wide = false }: LayoutProps) {
             </div>
           )}
 
-          <div className="flex justify-end space-x-3 pt-3">
+          <div className="flex items-center justify-between gap-3 pt-3">
+            <button
+              type="button"
+              onClick={() => {
+                dialog.closeIfOpen('profile');
+                navigate('/delete-account');
+              }}
+              className="text-sm font-medium text-danger hover:underline"
+            >
+              Delete account
+            </button>
+            <div className="flex justify-end space-x-3">
             <button
               onClick={() => {
                 dialog.closeIfOpen('profile');
@@ -692,6 +713,7 @@ export function Layout({ children, wide = false }: LayoutProps) {
               {profileLoading ? 'Saving...' : profileSaved ? 'Saved!' : 'Save Changes'}
             </button>
             )}
+            </div>
           </div>
         </div>
       </Modal>
