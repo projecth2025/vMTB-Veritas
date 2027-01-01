@@ -114,6 +114,13 @@ yet applied):**
   meeting-start restriction has **no** equivalent server-side enforcement —
   it's client-side-only (disabled button); see the security finding in
   `docs/LEGACY_AND_KNOWN_ISSUES.md`.
+  **`20270102_board_visibility_and_join_gate.sql`** replaces the baseline
+  `mtbs` SELECT policy: a board is visible to its owner (via
+  `effective_owner_id()`, so the linked SDC too) and its members only, and
+  `anon` has no privileges on `mtbs`. Creating your own `profiles` row and
+  `join_mtb_by_code()` also require a Google identity
+  (`caller_is_google_linked()`), which every account has because sign-up
+  starts with Google in both apps.
 - `meeting_sessions`, `meeting_participants`, `mtb_members` — enabled
   2026-12-10 (`20261210_issue92_meeting_tables_rls.sql`, issue #92), with
   policies written for how they are actually used rather than the dormant
