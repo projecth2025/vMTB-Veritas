@@ -146,7 +146,16 @@ function setup(start: Date) {
       duration_seconds: null,
       left_reason: null,
     }],
-    profiles: [],
+    profiles: [{
+      id: USER,
+      full_name: "Dr Test",
+      profession: "Oncologist",
+      deleted_at: null,
+      erased_at: null,
+      role: "clinician",
+      linked_clinician_id: null,
+    }],
+    mtbs: [{ id: BOARD, closed_at: null }],
     meeting_session_status: [],
   };
 
@@ -239,4 +248,108 @@ Deno.test("session_heartbeat on an ended session does not extend ticket expiry",
   assertEquals(beat.status, 200);
   assertEquals(beat.body, { session_active: false });
   assertEquals(db.meeting_join_tickets[0].expires_at, originalExpiry);
+});
+
+Deno.test("redeem and bind still work for an active account on an open board", async () => {
+  const start = new Date("2026-12-21T10:00:00.000Z");
+  const { db, post } = setup(start);
+
+  const redeem = await post({ action: "redeem", ticket: TOKEN });
+  assertEquals(redeem.status, 200);
+  assertEquals(redeem.body, { display_name: "Dr Test", profession: "Oncologist" });
+
+  const bind = await post({
+    action: "bind",
+    ticket: TOKEN,
+    meeting_session_id: SESSION,
+    participant_id: "p-new",
+    display_name: "Spoofed Name",
+  });
+  assertEquals(bind.status, 200);
+  assertEquals(bind.body, { ok: true });
+  const row = db.meeting_participants.find((r) => r.participant_id === "p-new");
+  assertEquals(row?.verified_name, "Dr Test");
+  assertEquals(row?.verified_profession, "Oncologist");
+});
+
+Deno.test("closed boards reject meeting actions", async () => {
+  const start = new Date("2026-12-21T10:00:00.000Z");
+  const { db, post } = setup(start);
+  db.mtbs[0].closed_at = start.toISOString();
+
+  for (const body of [
+    { action: "redeem", ticket: TOKEN },
+    {
+      action: "bind",
+      ticket: TOKEN,
+      meeting_session_id: SESSION,
+      participant_id: PARTICIPANT_ID,
+    },
+    { action: "session_sync", ticket: TOKEN },
+    {
+      action: "session_heartbeat",
+      ticket: TOKEN,
+      meeting_session_id: SESSION,
+      participant_id: PARTICIPANT_ID,
+    },
+    {
+      action: "participant_leave",
+      ticket: TOKEN,
+      meeting_session_id: SESSION,
+      participant_id: PARTICIPANT_ID,
+    },
+  ]) {
+    const result = await post(body);
+    assertEquals(result.status, 403);
+    assertEquals(result.body, { error: "Board is closed" });
+  }
+});
+
+Deno.test("pending, erased and frozen accounts cannot join or drive meetings", async () => {
+  const start = new Date("2026-12-21T10:00:00.000Z");
+
+  // Pending deletion.
+  {
+    const { db, post } = setup(start);
+    db.profiles[0].deleted_at = start.toISOString();
+    const result = await post({ action: "redeem", ticket: TOKEN });
+    assertEquals(result.status, 403);
+    assertEquals(result.body, { error: "Account is not active" });
+  }
+
+  // Erased.
+  {
+    const { db, post } = setup(start);
+    db.profiles[0].erased_at = start.toISOString();
+    const result = await post({
+      action: "session_sync",
+      ticket: TOKEN,
+    });
+    assertEquals(result.status, 403);
+    assertEquals(result.body, { error: "Account is not active" });
+  }
+
+  // Frozen coordinator: linked clinician deleted.
+  {
+    const { db, post } = setup(start);
+    db.profiles[0].role = "site_data_coordinator";
+    db.profiles[0].linked_clinician_id = "clinician-1";
+    db.profiles.push({
+      id: "clinician-1",
+      full_name: "Dr Clinician",
+      profession: "Oncologist",
+      deleted_at: start.toISOString(),
+      erased_at: null,
+      role: "clinician",
+      linked_clinician_id: null,
+    });
+    const result = await post({
+      action: "participant_leave",
+      ticket: TOKEN,
+      meeting_session_id: SESSION,
+      participant_id: PARTICIPANT_ID,
+    });
+    assertEquals(result.status, 403);
+    assertEquals(result.body, { error: "Account is not active" });
+  }
 });

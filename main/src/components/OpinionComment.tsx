@@ -26,6 +26,8 @@ interface OpinionCommentProps {
   currentUserId: string | undefined;
   canReply: boolean;
   ownerId?: string;
+  /** The case owner's account is pending deletion or erased (issue #93). */
+  ownerDeleted?: boolean;
   compact?: boolean;
 }
 
@@ -37,6 +39,7 @@ export function OpinionComment({
   currentUserId,
   canReply,
   ownerId,
+  ownerDeleted = false,
   compact,
 }: OpinionCommentProps) {
   const [showReplyInput, setShowReplyInput] = useState(false);
@@ -47,8 +50,15 @@ export function OpinionComment({
 
   const isOwnOpinion = opinion.authorUserId === currentUserId;
   const isCaseOwner = opinion.authorUserId === ownerId;
+  const authorIsDeleted = opinion.authorDeleted === true || (isCaseOwner && ownerDeleted);
 
-  const authorLabel = isOwnOpinion ? 'You' : isCaseOwner ? 'Case Owner' : `Anonymous ${opinion.authorUserId?.slice(-2) || ''}`;
+  const authorLabel = isOwnOpinion && !authorIsDeleted
+    ? 'You'
+    : authorIsDeleted
+      ? 'Deleted user'
+      : isCaseOwner
+        ? 'Case Owner'
+        : `Anonymous ${opinion.authorUserId?.slice(-2) || ''}`;
 
   // Auto-resize reply textarea up to ~20 lines
   useEffect(() => {
@@ -111,7 +121,7 @@ export function OpinionComment({
             <span className="text-[10px] font-bold text-info">{authorLabel.charAt(0).toUpperCase()}</span>
           </div>
           <span className="text-sm font-semibold text-text">{authorLabel}</span>
-          {isCaseOwner && !isOwnOpinion && (
+          {isCaseOwner && !isOwnOpinion && !authorIsDeleted && (
             <span className="px-1.5 py-0.5 text-[9px] font-medium rounded bg-info-bg text-info">Owner</span>
           )}
           <span className="text-xs text-text-subtle">{timeAgo(opinion.createdAt)}</span>
@@ -200,6 +210,7 @@ export function OpinionComment({
                 currentUserId={currentUserId}
                 canReply={canReply}
                 ownerId={ownerId}
+                ownerDeleted={ownerDeleted}
                 compact={compact}
               />
             ))}

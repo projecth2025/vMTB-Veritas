@@ -159,9 +159,15 @@ an oversight (issue #73, section 6).
   the deferred lock-down) turns RLS on for the three `case_document_*` tables
   and `case_pipeline_runs`; #90 is merged on main (#99), but #91 must not be
   applied before #90 has moved the three pipeline Lambdas to the
-  service-role key. What stays open after both: `whatsapp_otps`, and the
-  blanket `anon` grants. Full per-table breakdown:
-  `docs/DATABASE_SCHEMA.md`.
+  service-role key. **Issue #93** (three migrations, written, not yet
+  applied) adds `profiles` own-row/active-only RLS (dropping the view-all
+  policy), active-account/closed-board rules across case/board/opinion/
+  meeting RLS, `feedback` and `speech_transcriptions` active-account policies
+  with `anon` revoked, and nine private tables (`mtb_board_history`,
+  `account_deletion_*`, `account_legal_*`) with RLS on, no policies and
+  `service_role`-only grants. What stays open after all of them:
+  `whatsapp_otps` (no RLS), and the blanket `anon` grants on tables outside
+  the revokes above. Full per-table breakdown: `docs/DATABASE_SCHEMA.md`.
 - **RESOLVED 2026-09-27 — `verify_whatsapp_otp`'s deployed version was stale
   relative to the repo.** The live copy (v19, last updated 2026-09-18) never
   read the `role`/`linked_clinician_id` signup fields, so every Site Data
@@ -177,17 +183,27 @@ an oversight (issue #73, section 6).
   still v2, byte-identical apart from that block, so OTP sending was
   unthrottled. Deployed as v3. Same root cause as the `verify_whatsapp_otp`
   case above: a repo-only Edge Function change is not live until deployed.
-- **Deleting a user can silently fail while the audit log says it succeeded.**
-  Most tables cascade from `auth.users`, but `case_document_redactions`
+- **Deleting a user can silently fail while the audit log says it succeeded
+  — superseded by issue #93 (written, not yet applied).** Historically some
+  tables cascaded from `auth.users`, but `case_document_redactions`
   (`created_by`/`removed_by`), `case_document_versions.created_by` and
-  `case_follow_ups.created_by` are `NO ACTION`, so any account that has
-  edited or redacted a document cannot be deleted — the delete transaction
-  fails, yet an `auth_audit_logs` `user_deleted` entry is still written.
+  `case_follow_ups.created_by` were `NO ACTION`, so any account that had
+  edited or redacted a document could not be deleted — the delete transaction
+  failed, yet an `auth_audit_logs` `user_deleted` entry was still written.
   Observed live on 2026-09-27 (account with 7 redaction rows survived its own
-  deletion event). `profiles_linked_clinician_id_fkey` is a second such
-  blocker once a Site Data Coordinator is linked to that clinician. No app
-  code deletes accounts, so this is dashboard-only — but don't trust the audit
-  trail alone to confirm an account is gone.
+  deletion event). `profiles_linked_clinician_id_fkey` was a second such
+  blocker once a Site Data Coordinator was linked to that clinician. Issue
+  #93 (`20270101_issue93_account_identity_and_helpers.sql`) repoints every
+  user FK at `profiles(id) ON DELETE NO ACTION`, drops the `profiles.id` →
+  `auth.users` FK, and adds the self-service deletion pipeline
+  (`docs/ACCOUNT_DELETION.md`), so deleting the `auth.users` row no longer
+  cascades through or gets blocked by dependent data. **Still true until the
+  #93 migrations are applied and for manual Supabase-dashboard deletion
+  afterwards:** a manual dashboard `deleteUser` bypasses the #93 pipeline (no
+  legal record, no S3 purge, no board handover; it just leaves the scrubbed
+  profile row and dependent rows behind with the auth login gone). Use the
+  app / `delete_account` job rather than the dashboard, and don't trust the
+  audit trail alone.
 - **The onboarding tour-restart test helper is not granted to
   `authenticated`.** `onboarding_test_restart_if_new_sign_in()`
   (`20260919_onboarding_test_restart.sql`) fails with "permission denied for
@@ -279,6 +295,38 @@ an oversight (issue #73, section 6).
   side door by an unrelated signed-in user. Closed for real once that
   migration is applied. See "Realtime publication" in
   `docs/DATABASE_SCHEMA.md`.
+
+## Account deletion (issue #93) — known limits / out of scope
+
+Deliberate product boundaries recorded in the issue; do not "fix" these as
+drive-by changes without a new product decision:
+
+- **No notifications** to board members when an owner/member leaves or
+  deletes their account, and no admin-side deletion of other users.
+- **No backups handling** — a restored database backup can contain
+  pre-deletion data by definition.
+- **Free-text names are not scrubbed.** Structured identity fields are
+  replaced with "Deleted user" / cleared, but names typed into case
+  summaries, documents, meeting minutes/transcripts, free-text case
+  explanations or opinion text are out of scope. The legal record also never
+  stores patient names (kept cases have `patient_name` nulled on day 30;
+  ticked cases are hard-deleted).
+- **No coordinator relinking.** A Site Data Coordinator linked to a deleted
+  clinician is frozen and can only delete themselves; there is no flow to
+  link them to a new clinician.
+- **Legal record is service-role only** — private tables, no UI, no API
+  exposure; `purge_expired_legal_records` deletes rows 5 years after final
+  deletion. `whatsapp_otps` is still an open table (see the RLS finding
+  above).
+- **Manual dashboard deletion** of an auth user does not run the #93
+  pipeline (no legal record, S3 purge or handover). Use the app /
+  `delete_account` Edge Function.
+- **Scheduled jobs need operator setup**: the migrations install guarded
+  `pg_cron` schedules, but the Vault URL/secret (`account_deletion_cron_url`,
+  `account_deletion_cron_secret`) and Edge env
+  (`DELETE_ACCOUNT_CRON_SECRET`, S3 credentials/bucket/region) must be
+  created before day-30 erasure runs. Details: `docs/ACCOUNT_DELETION.md`.
+- Full behaviour and deployment contract: `docs/ACCOUNT_DELETION.md`.
 
 ## Known gap: no live case-detail updates for MTB members
 

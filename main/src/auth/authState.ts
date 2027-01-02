@@ -49,6 +49,8 @@ export type RegistrationReason = 'no_profile_row' | 'not_verified';
 
 // The signed-in half of the machine: a session Supabase has confirmed,
 // walked through its profile check.
+export type AccountRestriction = 'pending_deletion' | 'frozen' | 'erased';
+
 export type SignedInState =
   | { phase: 'checking_profile'; user: AuthUser }
   | { phase: 'profile_error'; user: AuthUser; reason: ProfileErrorReason }
@@ -59,6 +61,12 @@ export type SignedInState =
       linkedClinicianId: string | null;
       reason: RegistrationReason;
     }
+  // Signed in with a session Supabase confirmed, but the account is not
+  // usable: pending deletion (can restore), frozen (linked clinician deleted),
+  // or erased (permanently deleted). See issue #93.
+  | { phase: 'account_pending_deletion'; user: AuthUser; restoreDeadlineAt: string | null }
+  | { phase: 'account_frozen'; user: AuthUser }
+  | { phase: 'account_erased'; user: AuthUser }
   | { phase: 'ready'; user: AuthUser; role: UserRole; linkedClinicianId: string | null };
 
 export type AuthState =
@@ -84,6 +92,11 @@ export type ProfileLoaded =
       reason: RegistrationReason;
       role: UserRole | null;
       linkedClinicianId: string | null;
+    }
+  | {
+      status: 'restricted';
+      restriction: AccountRestriction;
+      restoreDeadlineAt?: string | null;
     };
 
 export type AuthEvent =
@@ -102,6 +115,9 @@ export function isSignedIn(state: AuthState): state is SignedInState {
     state.phase === 'checking_profile' ||
     state.phase === 'profile_error' ||
     state.phase === 'registration_incomplete' ||
+    state.phase === 'account_pending_deletion' ||
+    state.phase === 'account_frozen' ||
+    state.phase === 'account_erased' ||
     state.phase === 'ready'
   );
 }
@@ -210,6 +226,19 @@ export function authReducer(state: AuthState, event: AuthEvent): AuthState {
         const p = event.profile;
         if (p.status === 'ready') {
           return { phase: 'ready', user: s.user, role: p.role, linkedClinicianId: p.linkedClinicianId };
+        }
+        if (p.status === 'restricted') {
+          if (p.restriction === 'pending_deletion') {
+            return {
+              phase: 'account_pending_deletion',
+              user: s.user,
+              restoreDeadlineAt: p.restoreDeadlineAt ?? null,
+            };
+          }
+          if (p.restriction === 'frozen') {
+            return { phase: 'account_frozen', user: s.user };
+          }
+          return { phase: 'account_erased', user: s.user };
         }
         return {
           phase: 'registration_incomplete',

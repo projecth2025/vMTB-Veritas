@@ -67,8 +67,9 @@ export async function extractEdgeFunctionError(
  * - `signup` -- completing signup / Google OAuth account creation
  * - `reset`  -- forgot-password reset_verify
  * - `verify` -- verifying or changing a WhatsApp number on an existing account
+ * - `delete_account` -- identity check before self-service account deletion
  */
-export type OtpPurpose = 'login' | 'signup' | 'reset' | 'verify';
+export type OtpPurpose = 'login' | 'signup' | 'reset' | 'verify' | 'delete_account';
 
 /**
  * Sends WhatsApp OTP to the provided phone number.
@@ -348,6 +349,70 @@ export async function completePasswordReset(params: {
   } catch (error) {
     console.error('Error completing password reset:', error);
     const cleanErr = await extractEdgeFunctionError(error, 'Failed to reset password. Please try again.');
+    return { success: false, error: cleanErr };
+  }
+}
+
+/**
+ * Verifies the WhatsApp OTP sent for account deletion and returns the
+ * short-lived single-use proof that `delete_account` consumes (issue #93).
+ * The server checks the caller's JWT and stored verified phone; `phone` is
+ * optional and only used to reject a mismatch.
+ */
+export async function verifyWhatsAppOTPForDeleteAccount(params: {
+  phone?: string;
+  otp: string;
+}): Promise<{
+  success: boolean;
+  proof?: string;
+  expires_at?: string;
+  error?: string;
+  code?: string;
+}> {
+  try {
+    const payload: Record<string, unknown> = {
+      action: 'delete_account_verify',
+      otp: params.otp,
+    };
+    if (params.phone) payload.phone = formatPhoneNumber(params.phone);
+
+    const { data, error } = await supabase.functions.invoke('verify_whatsapp_otp', {
+      body: payload,
+    });
+
+    if (error) {
+      console.error('Error verifying WhatsApp OTP for account deletion:', error);
+      let code: string | undefined;
+      try {
+        if (error.context && typeof error.context.clone === 'function') {
+          const parsed = await error.context.clone().json();
+          if (typeof parsed?.code === 'string') code = parsed.code;
+        }
+      } catch {
+        // Not a JSON body.
+      }
+      const cleanErr = await extractEdgeFunctionError(
+        error,
+        'The code is incorrect or has expired. Please try again.'
+      );
+      return { success: false, error: cleanErr, code };
+    }
+
+    if (data?.error) {
+      return { success: false, error: data.error, code: data.code };
+    }
+
+    return {
+      success: true,
+      proof: data.proof,
+      expires_at: data.expires_at,
+    };
+  } catch (error) {
+    console.error('Error verifying WhatsApp OTP for account deletion:', error);
+    const cleanErr = await extractEdgeFunctionError(
+      error,
+      'The code is incorrect or has expired. Please try again.'
+    );
     return { success: false, error: cleanErr };
   }
 }

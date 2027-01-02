@@ -40,8 +40,8 @@ export function MTBs() {
         return b.experts - a.experts;
       }
 
-      const aIsOwner = a.ownerId === effectiveOwnerId;
-      const bIsOwner = b.ownerId === effectiveOwnerId;
+      const aIsOwner = !a.closedAt && Boolean(effectiveOwnerId) && a.ownerId === effectiveOwnerId;
+      const bIsOwner = !b.closedAt && Boolean(effectiveOwnerId) && b.ownerId === effectiveOwnerId;
       if (aIsOwner && !bIsOwner) return -1;
       if (!aIsOwner && bIsOwner) return 1;
       return a.name.localeCompare(b.name);
@@ -137,7 +137,8 @@ export function MTBs() {
         ) : (
           <div className={`grid gap-3 ${isMobile ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4'}`}>
             {sortedMtbs.map((mtb) => {
-              const isOwner = mtb.ownerId === effectiveOwnerId;
+              const isClosed = Boolean(mtb.closedAt);
+              const isOwner = !isClosed && Boolean(effectiveOwnerId) && mtb.ownerId === effectiveOwnerId;
               return (
                 <div
                   key={mtb.id}
@@ -145,16 +146,20 @@ export function MTBs() {
                   className="bg-surface rounded-xl shadow-sm border border-border hover:shadow-md transition-shadow cursor-pointer overflow-hidden"
                 >
                   <div className="flex">
-                    <div className="w-1.5 bg-primary" />
+                    <div className={`w-1.5 ${isClosed ? 'bg-border-strong' : 'bg-primary'}`} />
                     <div className="p-4 flex-1">
                       <div className="mb-3 flex items-start justify-between gap-2">
                         <h3 className="text-base font-semibold line-clamp-2 text-text-muted">{mtb.name}</h3>
                         <span
                           className={`px-2.5 py-1 text-xs rounded-full font-medium whitespace-nowrap ${
-                            isOwner ? 'bg-status-verified-bg text-status-verified-text' : 'bg-status-processing-bg text-status-processing-text'
+                            isClosed
+                              ? 'bg-surface-muted text-text-subtle'
+                              : isOwner
+                                ? 'bg-status-verified-bg text-status-verified-text'
+                                : 'bg-status-processing-bg text-status-processing-text'
                           }`}
                         >
-                          {isOwner ? 'Owner' : 'Member'}
+                          {isClosed ? 'Closed' : isOwner ? 'Owner' : 'Member'}
                         </span>
                       </div>
 

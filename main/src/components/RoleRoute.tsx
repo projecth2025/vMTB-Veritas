@@ -3,6 +3,7 @@ import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth, UserRole } from '../context/AuthContext';
 import { decideRoute } from '../auth/routeDecision';
 import { ProfileErrorScreen } from './ProfileErrorScreen';
+import { AccountStatusScreen } from './AccountStatusScreen';
 
 // Where each role lands at its own "home" -- the single definition lives
 // with the routing logic (auth/routeDecision.ts's decideRoute uses it
@@ -50,6 +51,13 @@ export function RoleRoute({ allowedRoles, children }: { allowedRoles: UserRole[]
     case 'retry':
       // Signed in, profile couldn't be loaded: retry screen, never /signup.
       return <ProfileErrorScreen reason={decision.reason} />;
+    case 'account_status':
+      return (
+        <AccountStatusScreen
+          restriction={decision.restriction}
+          restoreDeadlineAt={decision.restoreDeadlineAt}
+        />
+      );
     case 'render':
       return <>{children}</>;
     case 'redirect':

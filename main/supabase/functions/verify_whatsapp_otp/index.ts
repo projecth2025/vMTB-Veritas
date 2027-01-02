@@ -35,6 +35,15 @@ async function hashOTP(otp: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Raw single-use proof handed to the caller after an account-deletion
+// verification step; only its SHA-256 hash is stored, and delete_account
+// hashes the presented proof before calling begin_account_deletion.
+function generateProof(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function hmacHex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const cryptoKey = await crypto.subtle.importKey(
@@ -88,7 +97,7 @@ function json(payload: Record<string, unknown>, status = 200): Response {
    and validated: an unknown or missing one is a 400, never a guess.
 
    Every caller in the browser sends it (main/src/services/whatsappOtp.ts). */
-const KNOWN_ACTIONS = ["get_email", "reset_password", "reset_verify", "login", "signup"] as const;
+const KNOWN_ACTIONS = ["get_email", "reset_password", "reset_verify", "login", "signup", "delete_account_verify"] as const;
 type Action = (typeof KNOWN_ACTIONS)[number];
 
 /* =========================
@@ -110,6 +119,7 @@ const EXPECTED_OTP_PURPOSES: Record<Action, readonly string[] | null> = {
   reset_password: null,
   reset_verify: ["reset"],
   login: ["login"],
+  delete_account_verify: ["delete_account"],
   // signup covers two client flows: completing a Google-OAuth signup and an
   // existing account verifying/changing its WhatsApp number. Both update the
   // same account, so both purposes are accepted for this action.
@@ -343,6 +353,93 @@ Deno.serve(async (req) => {
 
         console.log("[verify_whatsapp_otp] reset_password succeeded:", !!passData?.user?.id);
         return json({ success: true }, 200);
+      }
+
+      // Account deletion verification (issue #93): a signed-in caller proves
+      // they still control the verified WhatsApp number on their own profile.
+      // On success this mints a single-use 10-minute proof (stored hashed)
+      // that delete_account consumes via begin_account_deletion.
+      case "delete_account_verify": {
+        const authHeader = req.headers.get("Authorization") ?? "";
+        const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+        if (!token) {
+          return json({ error: "Authentication required." }, 401);
+        }
+        const { data: callerData, error: callerErr } = await supabaseAdmin.auth.getUser(token);
+        if (callerErr || !callerData?.user) {
+          return json({ error: "Invalid or expired session. Please log in again." }, 401);
+        }
+        const callerId = callerData.user.id;
+
+        const { data: profile, error: profileErr } = await supabaseAdmin
+          .from("profiles")
+          .select("id, whatsapp_number, whatsapp_verified, deleted_at, erased_at")
+          .eq("id", callerId)
+          .maybeSingle();
+        if (profileErr) {
+          console.error("[verify_whatsapp_otp] delete-account profile lookup failed:", profileErr.code);
+          return json({ error: "Verification is temporarily unavailable. Please try again." }, 503);
+        }
+        if (!profile) {
+          return json({ error: "Account not found." }, 404);
+        }
+        if (profile.erased_at) {
+          return json({ error: "This account has already been permanently deleted." }, 403);
+        }
+        if (profile.deleted_at) {
+          return json({ error: "This account is already scheduled for deletion." }, 409);
+        }
+        const storedPhone = normalisePhone(profile.whatsapp_number);
+        if (!profile.whatsapp_verified || !storedPhone) {
+          return json(
+            { error: "No verified WhatsApp number on this account.", code: "no_verified_whatsapp" },
+            400,
+          );
+        }
+        if (!otp) {
+          return json({ error: "Phone number and OTP are required" }, 400);
+        }
+        if (phone && normalisePhone(phone) !== storedPhone) {
+          return json({ error: "Enter the WhatsApp number on your account." }, 403);
+        }
+
+        const otpFailure = await checkAndClaimOtp(
+          supabaseAdmin,
+          storedPhone,
+          otp,
+          EXPECTED_OTP_PURPOSES.delete_account_verify ?? [],
+        );
+        if (otpFailure) return otpFailure;
+
+        const rawProof = generateProof();
+        const proofHash = await hashOTP(rawProof);
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+        // Housekeeping: expired proofs for this account are useless.
+        await supabaseAdmin
+          .from("account_deletion_verifications")
+          .delete()
+          .eq("user_id", callerId)
+          .lt("expires_at", new Date().toISOString());
+
+        const { error: insertErr } = await supabaseAdmin
+          .from("account_deletion_verifications")
+          .insert({
+            user_id: callerId,
+            method: "whatsapp_otp",
+            proof_hash: proofHash,
+            expires_at: expiresAt.toISOString(),
+          });
+        if (insertErr) {
+          console.error("[verify_whatsapp_otp] could not store delete-account proof:", insertErr.code);
+          return json({ error: "Verification is temporarily unavailable. Please try again." }, 503);
+        }
+
+        return json({
+          success: true,
+          proof: rawProof,
+          expires_at: expiresAt.toISOString(),
+        }, 200);
       }
 
       // ---- The three actions that consume an OTP code ----

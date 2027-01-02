@@ -6,12 +6,23 @@
 // about password recovery, only the other checked allowed roles). Every
 // guard now asks this single function what to do.
 
-import type { AuthState, SignedInState, UserRole, ProfileErrorReason } from './authState';
+import type {
+  AccountRestriction,
+  AuthState,
+  SignedInState,
+  UserRole,
+  ProfileErrorReason,
+} from './authState';
 import { roleHomePath } from './authState';
 
 export type RouteDecision =
   | { kind: 'loading' }
   | { kind: 'retry'; reason: ProfileErrorReason }
+  | {
+      kind: 'account_status';
+      restriction: AccountRestriction;
+      restoreDeadlineAt: string | null;
+    }
   | { kind: 'render' }
   | { kind: 'redirect'; to: string; replace?: boolean };
 
@@ -47,15 +58,19 @@ export function decideRoute(
     // Recovery link with no session behind it: only /reset-password is
     // interesting, everything else is the login page.
     if (!state.session) return { kind: 'redirect', to: '/login' };
-    return decideSignedIn(state.session, allowedRoles);
+    return decideSignedIn(state.session, location, allowedRoles);
   }
 
   if (state.phase === 'signed_out') return { kind: 'redirect', to: '/login' };
 
-  return decideSignedIn(state, allowedRoles);
+  return decideSignedIn(state, location, allowedRoles);
 }
 
-function decideSignedIn(session: SignedInState, allowedRoles?: UserRole[]): RouteDecision {
+function decideSignedIn(
+  session: SignedInState,
+  location: RouteLocation,
+  allowedRoles?: UserRole[],
+): RouteDecision {
   switch (session.phase) {
     case 'checking_profile':
       // Profile request in flight -- never guess (an abandoned Google
@@ -71,6 +86,23 @@ function decideSignedIn(session: SignedInState, allowedRoles?: UserRole[]): Rout
       // Signed in but WhatsApp never verified -- send them back to pick up
       // signup where they left off, not into the app.
       return { kind: 'redirect', to: '/signup', replace: true };
+
+    case 'account_pending_deletion':
+      return {
+        kind: 'account_status',
+        restriction: 'pending_deletion',
+        restoreDeadlineAt: session.restoreDeadlineAt,
+      };
+
+    case 'account_frozen':
+      // A frozen coordinator may still open Settings → Delete account (their
+      // own account is active and can be deleted); every other page shows
+      // the frozen status screen.
+      if (location.pathname === '/delete-account') return { kind: 'render' };
+      return { kind: 'account_status', restriction: 'frozen', restoreDeadlineAt: null };
+
+    case 'account_erased':
+      return { kind: 'account_status', restriction: 'erased', restoreDeadlineAt: null };
 
     case 'ready':
       if (allowedRoles && !allowedRoles.includes(session.role)) {

@@ -8,6 +8,12 @@ import {
   type AuthUser,
   type UserRole,
 } from '../auth/authState';
+import {
+  getAccountStatus,
+  restoreAccount as restoreAccountRequest,
+  type AccountStatus,
+  type RestoreAccountResult,
+} from '../services/deleteAccount';
 
 export type { AuthUser, UserRole };
 
@@ -51,7 +57,10 @@ interface AuthContextType {
   loginWithPhone: (countryCode: string, phoneNumber: string, password: string) => Promise<void>;
   sendPhoneOtp: (countryCode: string, phoneNumber: string) => Promise<void>;
   verifyPhoneOtp: (countryCode: string, phoneNumber: string, otpCode: string) => Promise<void>;
-  signInWithGoogle: (flow?: 'login' | 'signup') => Promise<void>;
+  signInWithGoogle: (flow?: 'login' | 'signup' | 'delete-account') => Promise<void>;
+  // Restores a pending-deletion account (issue #93) and reloads the profile.
+  // Returns the server result so the status screen can show a refusal message.
+  restoreAccount: () => Promise<RestoreAccountResult>;
   signup: (params: {
     name: string;
     email: string;
@@ -185,6 +194,48 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   //     data problem instead of silently defaulting to 'clinician'.
   const loadProfile = async (id: string) => {
     try {
+      // Account status first (issue #93): a pending, frozen or erased profile
+      // is hidden by profiles RLS (is_account_active), so reading the table
+      // directly would turn it into a misleading PGRST116. The status
+      // endpoint runs with the service role and is the single source of the
+      // restricted phases.
+      let accountStatus: AccountStatus;
+      try {
+        accountStatus = await getAccountStatus();
+      } catch (statusErr) {
+        console.error('[AUTH] Account status check failed:', statusErr);
+        dispatch({ type: 'PROFILE_FAILED', userId: id, reason: 'load_failed' });
+        return;
+      }
+      if (accountStatus.status === 'pending_deletion') {
+        dispatch({
+          type: 'PROFILE_LOADED',
+          userId: id,
+          profile: {
+            status: 'restricted',
+            restriction: 'pending_deletion',
+            restoreDeadlineAt: accountStatus.restoreDeadlineAt,
+          },
+        });
+        return;
+      }
+      if (accountStatus.status === 'frozen') {
+        dispatch({
+          type: 'PROFILE_LOADED',
+          userId: id,
+          profile: { status: 'restricted', restriction: 'frozen' },
+        });
+        return;
+      }
+      if (accountStatus.status === 'erased') {
+        dispatch({
+          type: 'PROFILE_LOADED',
+          userId: id,
+          profile: { status: 'restricted', restriction: 'erased' },
+        });
+        return;
+      }
+
       const { data, error } = await supabase
         .from('profiles')
         .select('full_name, profession, avatar_key, whatsapp_verified, role, linked_clinician_id')
@@ -484,15 +535,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const signInWithGoogle = async (flow: 'login' | 'signup' = 'login') => {
-    const redirectUrl = `${window.location.origin}/auth/callback${flow === 'signup' ? '?flow=signup' : ''}`;
+  const signInWithGoogle = async (flow: 'login' | 'signup' | 'delete-account' = 'login') => {
+    const flowQuery = flow === 'login' ? '' : `?flow=${flow}`;
+    const redirectUrl = `${window.location.origin}/auth/callback${flowQuery}`;
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo: redirectUrl,
+        // Account deletion needs a fresh sign-in by the same person: force the
+        // Google account picker and skip automatic re-use of a recent login.
+        ...(flow === 'delete-account'
+          ? { queryParams: { prompt: 'select_account', max_age: '0' } }
+          : {}),
       },
     });
     if (error) throw error;
+  };
+
+  const restoreAccount = async (): Promise<RestoreAccountResult> => {
+    const id = currentSession(stateRef.current)?.user.id;
+    if (!id) {
+      return { ok: false, code: 'NOT_AUTHENTICATED', message: 'Please sign in again.' };
+    }
+    const result = await restoreAccountRequest();
+    if (result.ok) {
+      profileLoadUserIdRef.current = null;
+      await loadProfile(id);
+    }
+    return result;
   };
 
   const signup = async ({ name, email, password, profession, hospital, whatsappNumber }: {
@@ -557,7 +627,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const value = useMemo(() => ({ authState: state, isAuthenticated, user, loading, isInPasswordRecovery, registrationComplete, role, linkedClinicianId, effectiveOwnerId, markRegistrationComplete, setKnownRole, retryProfileLoad, updateAvatarKey, updateProfileInfo, login, loginWithPhone, sendPhoneOtp, verifyPhoneOtp, signInWithGoogle, signup, requestPasswordReset, logout }), [state, isAuthenticated, user, loading, isInPasswordRecovery, registrationComplete, role, linkedClinicianId, effectiveOwnerId]);
+  const value = useMemo(() => ({ authState: state, isAuthenticated, user, loading, isInPasswordRecovery, registrationComplete, role, linkedClinicianId, effectiveOwnerId, markRegistrationComplete, setKnownRole, retryProfileLoad, updateAvatarKey, updateProfileInfo, login, loginWithPhone, sendPhoneOtp, verifyPhoneOtp, signInWithGoogle, restoreAccount, signup, requestPasswordReset, logout }), [state, isAuthenticated, user, loading, isInPasswordRecovery, registrationComplete, role, linkedClinicianId, effectiveOwnerId]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

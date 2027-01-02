@@ -96,3 +96,32 @@ From RLS on the meeting and membership tables (2026-12-10, issue #92).
   `create_meeting_join_ticket`'s owner check back on `auth.uid()`, so an SDC
   can mint a ticket only for a board they personally own or joined rather
   than for their linked clinician's board.
+
+From account deletion and board handover (issue #93). Apply the three
+rollbacks in reverse order (part 3, then part 2, then part 1) because each
+later part builds on columns, tables and helpers from the earlier ones; the
+Edge Functions (`delete_account`, `send_whatsapp_otp`, `verify_whatsapp_otp`,
+`meeting_participant_identity`) and the web/Android UI must be rolled back
+with them.
+
+- `20270103_issue93_account_deletion_and_jobs_rollback.sql` — unschedules the
+  `issue93_account_deletion_daily` and `issue93_legal_record_purge` cron jobs
+  when pg_cron is installed, drops the deletion-request / verification /
+  snapshot / 5-year legal tables and their RPCs, and restores the pre-#93
+  `feedback` and `speech_transcriptions` policies and anon grants.
+- `20270102_issue93_board_history_and_handover_rollback.sql` — drops the
+  private `mtb_board_history` table and triggers, the closed-board
+  `mtb_cases` guard, `set_mtb_co_owner` and the handover-aware
+  `leave_mtb(uuid, uuid)`, restores the old 1-argument `leave_mtb(uuid)` and
+  puts the pre-#93 `join_mtb_by_code`, `create_case_with_initial_run`,
+  `get_mtb_transcripts`, `link_transcript_to_mtb` and
+  `create_meeting_join_ticket` bodies back.
+- `20270101_issue93_account_identity_and_helpers_rollback.sql` — restores the
+  pre-#93 foreign keys (back to `auth.users` with their old delete actions;
+  `profiles_id_fkey` is re-added `NOT VALID` so scrubbed/orphan profiles do
+  not block it), removes the account lifecycle columns (`profiles.deleted_at`,
+  `erased_at`, `cases.deleted_with_account_at`, `mtbs.closed_at`,
+  `mtb_members.is_co_owner`), disables profile RLS, restores the old profile,
+  case, board and meeting policies/grants and the pre-#93 view and RPC
+  bodies, and drops the active-account helper predicates. Re-opens cascading
+  account deletion and makes deleted accounts' profiles/cases visible again.
