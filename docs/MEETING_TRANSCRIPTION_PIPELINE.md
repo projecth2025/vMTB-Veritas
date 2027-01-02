@@ -37,6 +37,209 @@ these services currently run in `asia-southeast1`/Singapore).
                               └────────────────────────────────────────────┘
 ```
 
+## Record mode and post-meeting batch transcription (issue #107)
+
+The live streaming pipeline below is kept as the rollback path. After the
+provisioning and switch-over steps in this document, the pipeline records
+audio during the meeting and transcribes after it ends:
+
+```
+During the meeting — Jitsi VM (asia-south1)
+  JVB ──ws://127.0.0.1:8095──▶ relay (opus-transcriber-proxy, PROVIDER=record, systemd)
+                                decode Opus → 16 kHz PCM → WAV pieces per speaker (≤ 60 s)
+                                └─ upload ▶ gs://vmtb-meeting-audio/meetings/<meeting_id>/<tag>/<start_ms>.wav
+
+At meeting end — relay
+  wait until this meeting's pieces are uploaded ▶ start Cloud Run job meeting-transcribe-job (MEETING_ID=<id>)
+
+After the meeting — Cloud Run job, 1× L4 (asia-southeast1)
+  create the PENDING row ▶ read the pieces ▶ faster-whisper with silence filter ▶ replace the segments ▶ publish meeting.completed
+
+transcript-worker (only change: paged read)
+  transcript files ▶ minutes ▶ COMPLETED ▶ stop VM          (same as today)
+```
+
+- No database migration is needed.
+- Live captions are removed; the Jitsi prejoin screen shows a notice that the
+  meeting is transcribed and that audio is kept for 7 days.
+- `stt-service` and the Cloud Run relay stay deployed but unused (scaled to
+  zero, no cost) as the rollback path.
+- The audio bucket is private, in Mumbai, and its lifecycle rule deletes every
+  object after 7 days. Audio is only stored in that bucket (no raw audio is
+  kept locally after upload and the spool deletes each file once uploaded).
+- After a session closes, the relay waits for that meeting's uploads, then
+  waits 60 seconds before triggering the job. If a session with the same
+  meeting id reconnects during that window, the trigger is skipped so a
+  mid-meeting JVB reconnect does not transcribe a partial meeting.
+- If the relay restarts with WAV pieces still in its spool, it uploads them on
+  startup and triggers the job for each recovered meeting after the same
+  settle check, so a VM stop between the meeting ending and the job trigger
+  does not lose the meeting.
+
+### Audio bucket (provision after merge)
+
+| Setting | Value |
+|---|---|
+| Name | `vmtb-meeting-audio` |
+| Project | `vmtb-new` |
+| Location | `asia-south1` (Mumbai), Standard class |
+| Uniform bucket-level access | on |
+| Public access prevention | enforced |
+| Object versioning | off |
+| Soft delete | off (`--soft-delete-duration=0`) |
+| Lifecycle | delete objects at age 7 days |
+| Access | relay service account `roles/storage.objectCreator`; batch job service account `roles/storage.objectViewer`; no one else except project owners |
+
+```bash
+cat > lifecycle.json <<'EOF'
+{"rule":[{"action":{"type":"Delete"},"condition":{"age":7}}]}
+EOF
+gcloud storage buckets create gs://vmtb-meeting-audio --project vmtb-new \
+  --location asia-south1 --default-storage-class STANDARD \
+  --uniform-bucket-level-access --public-access-prevention \
+  --soft-delete-duration=0 --lifecycle-file=lifecycle.json
+gcloud storage buckets add-iam-policy-binding gs://vmtb-meeting-audio \
+  --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+  --role=roles/storage.objectCreator
+gcloud storage buckets add-iam-policy-binding gs://vmtb-meeting-audio \
+  --member=serviceAccount:vmtb-services@vmtb-new.iam.gserviceaccount.com \
+  --role=roles/storage.objectViewer
+```
+
+### Batch job: `meeting-transcribe-job`
+
+Entry point: `stt-service/app/batch.py` (`python -m app.batch`). The image is
+the existing `stt-service/Dockerfile`, with `STT_MODEL` baked in at build time
+through the `stt_model` workflow input. Deployment is done by
+`.github/workflows/deploy-meeting-transcribe-job.yml`.
+
+The job:
+
+1. validates `MEETING_ID` (`^[A-Za-z0-9_-]{1,128}$`);
+2. calls `ensure_meeting_transcript(p_meeting_id)`;
+3. lists and reads `meetings/<MEETING_ID>/` pieces, groups by tag, merges
+   consecutive pieces with a gap of at most 500 ms;
+4. transcribes with `BatchedInferencePipeline` (1× L4, `STT_LANGUAGE` auto or
+   forced, `beam_size=5`, `batch_size=8`, `vad_filter=True`);
+5. deletes existing segments for the meeting and inserts new rows in batches
+   of 500, using Unix-second start/end times so `transcript-worker` can match
+   speakers to participant join/leave windows;
+6. publishes `{"event":"meeting.completed","meeting_id":"<id>","mtb_id":null}`
+   to `meeting-transcripts` (or publishes without transcribing when there is
+   no audio);
+7. on the final Cloud Run attempt (`CLOUD_RUN_TASK_ATTEMPT=1`), a failure calls
+   `claim_meeting_transcript` and `fail_meeting_transcript`, marking the
+   meeting `FAILED` instead of leaving it `PENDING`.
+
+### Speed test and model choice
+
+Before deploying the job, run the benchmark on a 30-minute mock discussion
+(16 kHz mono PCM16 WAV, English/Hindi mix, no patient data) uploaded under
+`gs://vmtb-meeting-audio/bench/`, with a hand-corrected 10-minute reference:
+
+```bash
+# Run as a one-off Cloud Run job execution with the same shape as the real job.
+python scripts/bench.py --bucket vmtb-meeting-audio --prefix bench/ \
+  --model medium --reference /path/to/reference.txt
+python scripts/bench.py --bucket vmtb-meeting-audio --prefix bench/ \
+  --model large-v3-turbo --reference /path/to/reference.txt
+```
+
+Compare word error rate (lower wins); if the lower-WER model's processing time
+is more than twice the other's, choose the faster one. Pass the chosen model as
+`stt_model` when running `Deploy meeting-transcribe-job`. To run the script as
+a one-off Cloud Run job execution with the same shape (1× L4, 4 vCPU, 16 GiB,
+`asia-southeast1`), deploy a temporary job from the same image with
+`--command python --args=scripts/bench.py,--bucket,...,--model,...` and grant
+it the same bucket-read access. Budget under ₹50 of GPU time for both models.
+
+### Provisioning and rollout (after this PR is merged)
+
+1. **Grant the job service account read access** to `vmtb-meeting-audio`
+   (command above). The job runs as `vmtb-services@vmtb-new.iam.gserviceaccount.com`,
+   which already reads the Supabase secrets and publishes to Pub/Sub.
+2. **Check GPU quota and deploy the job:** make sure the Cloud Run L4 quota in
+   `asia-southeast1` is at least 3 (one OCR job plus two meeting jobs at once;
+   `stt-service` already used up to 3). Actions → **Deploy
+   meeting-transcribe-job** → Run, with `stt_model` set to the benchmark
+   choice. Nothing calls it yet.
+3. **Deploy `transcript-worker`** with paging. It works in both modes.
+4. **Create the relay service account** with only these roles:
+   - `roles/storage.objectCreator` on `vmtb-meeting-audio`;
+   - `roles/run.jobsExecutorWithOverrides` on `meeting-transcribe-job`;
+   - `roles/logging.logWriter` and `roles/monitoring.metricWriter`.
+
+   ```bash
+   gcloud iam service-accounts create vmtb-meeting-relay --project vmtb-new \
+     --display-name="vMTB meeting relay (record mode)"
+   gcloud run jobs add-iam-policy-binding meeting-transcribe-job \
+     --project vmtb-new --region asia-southeast1 \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/run.jobsExecutorWithOverrides
+   gcloud projects add-iam-policy-binding vmtb-new \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/logging.logWriter
+   gcloud projects add-iam-policy-binding vmtb-new \
+     --member=serviceAccount:vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --role=roles/monitoring.metricWriter
+   ```
+
+   Check the VM's current account before switching and give the new account
+   any other role the VM still needs. With the VM stopped:
+
+   ```bash
+   gcloud compute instances describe jitsi-vm --zone asia-south1-c --project vmtb-new \
+     --format='value(serviceAccounts[].email)'
+   gcloud compute instances set-service-account jitsi-vm --zone asia-south1-c \
+     --project vmtb-new \
+     --service-account vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com \
+     --scopes cloud-platform
+   ```
+
+5. **Install the relay on the VM** as described in
+   `docs/JITSI_VM_OPERATIONS.md` Part 4 (Node 20, `/opt/vmtb-relay`, user
+   `vmtb-relay`, `/var/lib/vmtb-relay/spool`, `/etc/vmtb-relay.env`, systemd
+   unit `vmtb-relay.service`). It listens on `127.0.0.1:8095` but is not used
+   until Jicofo is switched.
+6. **Switch:**
+   - back up Jicofo config first:
+     `sudo cp /etc/jitsi/jicofo/jicofo.conf /etc/jitsi/jicofo/jicofo.conf.pre-107`
+   - point Jicofo's `url-template` at
+     `ws://127.0.0.1:8095/transcribe?sessionId={{MEETING_ID}}&sendBack=false`
+     and restart Jicofo;
+   - set `WAKE_TRANSCRIPTION_SERVICES=false` on `jitsi-activation-backend` and
+     deploy it;
+   - deploy `jitsi-frontend` with the prejoin notice.
+7. **Acceptance test** (4 speakers, 75 minutes, mock case, speech before 10
+   min, around 30 min, and after 65 min with a planted fact): verify the
+   meeting stays past 60 minutes, all 4 speakers and post-60-minute lines are
+   present, the planted fact is in the minutes, no `stt-service` instance
+   starts, CPU stays below 80%, and audio pieces exist for all speakers.
+8. **Re-run a meeting within 7 days** (audio remains until the lifecycle
+   rule deletes it):
+
+   ```bash
+   # First set its meeting_transcripts row back to PENDING.
+   gcloud run jobs execute meeting-transcribe-job --region asia-southeast1 \
+     --project vmtb-new --update-env-vars MEETING_ID=<id>
+   ```
+
+**Rollback:**
+
+1. Restore the Jicofo config from the backup created during switch-over and
+   restart Jicofo:
+
+   ```bash
+   sudo cp /etc/jitsi/jicofo/jicofo.conf.pre-107 /etc/jitsi/jicofo/jicofo.conf
+   sudo systemctl restart jicofo
+   ```
+
+   If the backup is missing, set `url-template` back to the Cloud Run relay
+   with the shared token:
+   `wss://<PROXY_URL>/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`
+   and restart Jicofo.
+2. Set `WAKE_TRANSCRIPTION_SERVICES=true` on the activation backend.
+
 ## Components
 
 | Component | Language | Where it lives | Job |
@@ -63,7 +266,7 @@ Reconciliation is now implemented as a lazy join-on-time-window, in the
    MeetingPage polls `POST /start-jitsi` (existing `jitsi-activation-backend`)
    and joins `meet.vmtb.in/<room>`. JVB begins transcription (see
    `docs/JITSI_TRANSCRIPTION_CONFIG.md` for the JVB-side wiring) and opens
-   `ws://<proxy>/transcribe?sessionId={{MEETING_ID}}&sendBack=true`.
+   `ws://<proxy>/transcribe?sessionId={{MEETING_ID}}&sendBack=true&token=<JVB_AUTH_SECRET>`.
 
 2. **Real time.** JVB sends `start`/`media` events. The proxy creates one
    OutgoingConnection per participant tag (own Opus decoder + own STT
@@ -75,7 +278,10 @@ Reconciliation is now implemented as a lazy join-on-time-window, in the
 
 3. **Failure isolation.** STT / Supabase / Pub/Sub failures are logged and
    swallowed by the proxy — transcription degrades but never breaks the
-   meeting. No raw audio is ever stored; audio exists only in memory.
+   meeting. In record mode the audio is written only to the private
+   `vmtb-meeting-audio` bucket (Mumbai) and deleted automatically after 7 days;
+   the old live mode exists only in memory. The relay deletes each local spool
+   file after a successful upload.
 
 4. **End of meeting.** JVB closes the WebSocket. The proxy ensures the
    `meeting_transcripts` row exists (PENDING), then publishes
@@ -240,7 +446,7 @@ Lifecycle:
 - **GCS** holds the canonical, versioned artifacts:
   `meetings/<meeting_id>/transcript/transcript-v{version}.{json,txt}`.
 
-## Environment variables (all 3 services)
+## Environment variables (pipeline services)
 
 ### `opus-transcriber-proxy`
 
@@ -248,13 +454,16 @@ Lifecycle:
 |---|---|---|
 | `HOST` / `PORT` | `0.0.0.0` / `8080` | Bind |
 | `LOG_LEVEL` | `info` | pino log level |
-| `PROVIDER` | `self-hosted` | `self-hosted` or `dummy` (offline/local-dev provider) |
+| `PROVIDER` | `self-hosted` | `self-hosted`, `dummy` (offline/local-dev), or `record` (VM relay) |
 | `STT_WS_URL` | — | WS URL of `stt-service` (required for `self-hosted`) |
 | `STT_SAMPLE_RATE` | `16000` | PCM sample rate sent to STT |
 | `STT_CHUNK_MS` | `60` | ms of PCM buffered before forwarding |
 | `STT_USE_ID_TOKEN` | `false` | Attach a Google ID token to the STT WS connection (for a non-public STT deploy) |
 | `STT_DRAIN_TIMEOUT_MS` | `10000` | Max wait for the STT end-of-stream flush on meeting close |
-| `STT_WARM_INTERVAL_MS` | `120000` | Authenticated `GET /ready` pings while a session is open (keeps the scale-to-zero STT instance warm). `0` disables |
+| `STT_WARM_INTERVAL_MS` | `120000` | Authenticated `GET /ready` pings while a session is open (keeps the scale-to-zero STT instance warm). `0` disables (also forced to `0` in record mode) |
+| `AUDIO_BUCKET` | — | Record mode: GCS bucket for WAV pieces (`vmtb-meeting-audio`) |
+| `AUDIO_SPOOL_DIR` | `/var/lib/vmtb-relay/spool` | Record mode: local spool directory on the VM |
+| `TRANSCRIBE_JOB` | — | Record mode: Cloud Run job resource, e.g. `projects/vmtb-new/locations/asia-southeast1/jobs/meeting-transcribe-job` |
 | `PERSISTENCE` | `supabase` | `supabase` or `none` |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | — | Required when `PERSISTENCE=supabase` |
 | `GCP_PROJECT_ID`, `PUBSUB_TOPIC` | — | For publishing `meeting.completed` |
@@ -278,6 +487,10 @@ Lifecycle:
 | `STT_IDLE_TIMEOUT_SECONDS` | `300` | Close the WS after this many seconds of silence (`0` disables) — prevents an orphaned connection holding a billable GPU |
 | `STT_DEVICE` | `auto` | `auto`/`cpu`/`cuda` |
 | `STT_COMPUTE_TYPE` | `auto` | `auto` (→ float16 GPU / int8 CPU) / `float16` / `int8` / `float32` |
+| `AUDIO_BUCKET` | — | Batch job: bucket containing `meetings/<meeting_id>/` pieces |
+| `GCP_PROJECT_ID`, `PUBSUB_TOPIC` | — / `meeting-transcripts` | Batch job: project and topic for the completion event |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | — | Batch job: Supabase REST credentials |
+| `STT_BATCH_BEAM_SIZE` / `STT_BATCH_SIZE` | `5` / `8` | Batch transcription decoding/batch settings |
 
 ### `transcript-worker`
 

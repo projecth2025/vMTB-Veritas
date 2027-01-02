@@ -279,3 +279,48 @@ describe('fail', () => {
     });
   });
 });
+describe('fetchSegments', () => {
+  it('pages through all rows in 1,000-row pages ordered by start_time and id', async () => {
+    const all = Array.from({ length: 2345 }, (_, i) => ({
+      ...segments[0]!,
+      start_time: i,
+      text: `line ${i}`,
+    }));
+    const calls: Array<{ op: string; arg?: unknown; value?: unknown }> = [];
+    const client = {
+      from(table: string) {
+        expect(table).toBe('meeting_transcript_segments');
+        const chain: Record<string, unknown> = {};
+        let rangeFrom = 0;
+        let rangeTo = 999;
+        for (const op of ['select', 'eq', 'order', 'range']) {
+          chain[op] = (arg?: unknown, value?: unknown) => {
+            calls.push({ op, arg, value });
+            if (op === 'range') {
+              rangeFrom = arg as number;
+              rangeTo = value as number;
+            }
+            return chain;
+          };
+        }
+        chain.then = (onFulfilled: (v: unknown) => unknown) =>
+          Promise.resolve({
+            data: all.slice(rangeFrom, rangeTo + 1),
+            error: null,
+          }).then(onFulfilled);
+        return chain;
+      },
+    };
+    const store = new SupabaseStore('https://x.supabase.co', 'service-role', client as never);
+
+    const rows = await store.fetchSegments('m1');
+
+    expect(rows).toHaveLength(2345);
+    expect(rows[0]!.text).toBe('line 0');
+    expect(rows[2344]!.text).toBe('line 2344');
+    const ranges = calls.filter((c) => c.op === 'range').map((c) => [c.arg, c.value]);
+    expect(ranges).toEqual([[0, 999], [1000, 1999], [2000, 2999]]);
+    const orders = calls.filter((c) => c.op === 'order').map((c) => c.arg);
+    expect(orders).toEqual(['start_time', 'id', 'start_time', 'id', 'start_time', 'id']);
+  });
+});

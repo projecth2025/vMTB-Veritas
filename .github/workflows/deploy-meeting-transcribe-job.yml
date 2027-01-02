@@ -1,0 +1,115 @@
+# Deploy meeting-transcribe-job (post-meeting batch transcription) to Cloud Run.
+#
+# Manual workflow: run the speed test first (stt-service/scripts/bench.py) and
+# pass the chosen model in stt_model. The job image is built from stt-service/.
+# See docs/MEETING_TRANSCRIPTION_PIPELINE.md for setup and IAM requirements.
+#
+# Required repository secrets: GCP_PROJECT_ID, GCP_WIF_PROVIDER, GCP_DEPLOY_SA
+# See docs/DEPLOYMENT.md.
+
+name: Deploy meeting-transcribe-job
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag (default: git short sha)"
+        required: false
+        default: ""
+      stt_model:
+        description: "Whisper model baked into the image (chosen by the benchmark)"
+        required: false
+        default: "medium"
+      region:
+        description: "Cloud Run job region (must be a Cloud Run GPU region)"
+        required: false
+        default: "asia-southeast1"
+
+permissions:
+  contents: read
+  id-token: write # required for Workload Identity Federation
+
+concurrency:
+  group: deploy-meeting-transcribe-job
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: ${{ github.event.inputs.region || 'asia-southeast1' }}
+  REPO: vmtb-services
+  JOB: meeting-transcribe-job
+  RUNTIME_SA: vmtb-services
+  AUDIO_BUCKET: vmtb-meeting-audio
+  PUBSUB_TOPIC: meeting-transcripts
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build image (Cloud Build)
+        run: |
+          set -euo pipefail
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$JOB:${{ steps.tag.outputs.tag }}"
+          BUILD_ID=$(gcloud builds submit "stt-service" \
+            --project "$PROJECT_ID" \
+            --config "stt-service/cloudbuild.yaml" \
+            --substitutions "_IMAGE=$IMAGE,_STT_DEVICE=gpu,_STT_MODEL=${{ inputs.stt_model }}" \
+            --format='value(id)' \
+            --async)
+          echo "Build id: $BUILD_ID"
+          for i in $(seq 1 100); do
+            STATUS=$(gcloud builds describe "$BUILD_ID" --project "$PROJECT_ID" --format='value(status)')
+            echo "[$i] status: $STATUS"
+            case "$STATUS" in
+              SUCCESS) exit 0 ;;
+              FAILURE|CANCELLED|TIMEOUT|INTERNAL_ERROR)
+                echo "::error::Cloud Build $BUILD_ID finished with $STATUS - inspect logs at https://console.cloud.google.com/cloud-build/builds/$BUILD_ID?project=$PROJECT_ID"
+                exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "::error::Timed out waiting for Cloud Build $BUILD_ID"
+          exit 1
+
+      - name: Deploy Cloud Run job
+        run: |
+          gcloud run jobs deploy "$JOB" \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --image "$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/$JOB:${{ steps.tag.outputs.tag }}" \
+            --command python \
+            --args=-m,app.batch \
+            --service-account "$RUNTIME_SA@$PROJECT_ID.iam.gserviceaccount.com" \
+            --gpu 1 \
+            --gpu-type nvidia-l4 \
+            --cpu 4 \
+            --memory 16Gi \
+            --tasks 1 \
+            --max-retries 1 \
+            --task-timeout 2h \
+            --set-env-vars "AUDIO_BUCKET=$AUDIO_BUCKET,STT_MODEL=${{ inputs.stt_model }},GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC=$PUBSUB_TOPIC" \
+            --set-secrets "SUPABASE_URL=supabase-url:latest,SUPABASE_SERVICE_ROLE_KEY=supabase-service-role-key:latest"
+
+      - name: Show job details
+        run: |
+          gcloud run jobs describe "$JOB" \
+            --project "$PROJECT_ID" --region "$REGION"

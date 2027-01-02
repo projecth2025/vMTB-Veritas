@@ -108,7 +108,7 @@ jobs:
             --min-instances 0 \
             --max-instances 10 \
             --timeout 3600 \
-            --set-env-vars "PROVIDER=self-hosted,STT_SAMPLE_RATE=16000,STT_CHUNK_MS=60,STT_USE_ID_TOKEN=true,GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC=meeting-transcripts,STT_WS_URL=$STT_WS_URL" \
+            --set-env-vars "PROVIDER=self-hosted,STT_SAMPLE_RATE=16000,STT_CHUNK_MS=60,STT_USE_ID_TOKEN=true,GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC=meeting-transcripts,STT_WARM_INTERVAL_MS=0,STT_WS_URL=$STT_WS_URL" \
             --set-secrets "SUPABASE_URL=supabase-url:latest,SUPABASE_SERVICE_ROLE_KEY=supabase-service-role-key:latest"
 
       - name: Show service URL

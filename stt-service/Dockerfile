@@ -27,6 +27,7 @@ RUN if [ "$STT_DEVICE" = "gpu" ]; then \
     fi
 
 COPY app ./app
+COPY scripts ./scripts
 
 # Bake the Whisper model into the image at build time so Cloud Run instances
 # start without hitting HuggingFace. Bakes on CPU regardless of runtime device.

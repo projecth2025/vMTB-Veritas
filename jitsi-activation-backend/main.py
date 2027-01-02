@@ -111,6 +111,13 @@ class Config:
         self.proxy_probe_timeout_seconds = float(
             os.environ.get("PROXY_PROBE_TIMEOUT_SECONDS", "8")
         )
+        # Issue #107 record mode: the relay runs on the Jitsi VM and audio is
+        # transcribed after the meeting by a batch job, so the old Cloud Run
+        # STT/proxy services no longer need waking. Defaults to true until the
+        # deployment switch-over sets this to false.
+        self.wake_transcription_services = os.environ.get(
+            "WAKE_TRANSCRIPTION_SERVICES", "true"
+        ).strip().lower() not in ("false", "0", "no", "off")
         # Public Jitsi origin on the VM. GCP reports RUNNING before nginx and
         # Prosody finish booting; probing this URL (default: the real meet
         # host) keeps /start-jitsi in "starting" until the browser can
@@ -725,7 +732,7 @@ def start_jitsi(current_user: Optional[dict] = Depends(get_current_user)) -> dic
         # stt: /ready returns 200 while status=="loading" — require status ok.
         ("stt", cfg.stt_service_name, "/ready", cfg.stt_probe_timeout_seconds, True),
         ("proxy", cfg.proxy_service_name, "/health", cfg.proxy_probe_timeout_seconds, False),
-    )
+    ) if cfg.wake_transcription_services else ()
     for key, name, health_path, probe_timeout, require_ok in services:
         try:
             url = _service_url(name)
@@ -806,8 +813,9 @@ def stop_jitsi(
         components["jvb"] = {"state": "error", "detail": str(exc)}
         stop_error = exc
 
-    for key, name in (("stt", cfg.stt_service_name), ("proxy", cfg.proxy_service_name)):
-        components[key] = {"state": "scale-to-zero (automatic)"}
+    if cfg.wake_transcription_services:
+        for key, name in (("stt", cfg.stt_service_name), ("proxy", cfg.proxy_service_name)):
+            components[key] = {"state": "scale-to-zero (automatic)"}
 
     all_down = components["jvb"]["state"] == "stopped"
     payload = {
@@ -996,21 +1004,22 @@ def status(current_user: Optional[dict] = Depends(get_current_user)) -> dict[str
     except Exception as exc:  # noqa: BLE001
         components["jvb"] = {"state": "error", "detail": str(exc)}
 
-    for key, name, health_path, require_ok in (
-        ("stt", cfg.stt_service_name, "/ready", True),
-        ("proxy", cfg.proxy_service_name, "/health", False),
-    ):
-        try:
-            url = _service_url(name)
-            healthy = bool(url) and probe(
-                url, health_path, cfg.stt_probe_timeout_seconds, require_status_ok=require_ok
-            )
-            components[key] = {
-                "state": "ready" if healthy else "cold-or-starting",
-                "url": url,
-            }
-        except Exception as exc:  # noqa: BLE001
-            components[key] = {"state": "error", "detail": str(exc)}
+    if cfg.wake_transcription_services:
+        for key, name, health_path, require_ok in (
+            ("stt", cfg.stt_service_name, "/ready", True),
+            ("proxy", cfg.proxy_service_name, "/health", False),
+        ):
+            try:
+                url = _service_url(name)
+                healthy = bool(url) and probe(
+                    url, health_path, cfg.stt_probe_timeout_seconds, require_status_ok=require_ok
+                )
+                components[key] = {
+                    "state": "ready" if healthy else "cold-or-starting",
+                    "url": url,
+                }
+            except Exception as exc:  # noqa: BLE001
+                components[key] = {"state": "error", "detail": str(exc)}
 
     return {
         "jitsi_public_url": cfg.jitsi_public_url,

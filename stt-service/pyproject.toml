@@ -5,11 +5,15 @@ description = "Streaming speech-to-text (faster-whisper) for the vMTB Veritas tr
 requires-python = ">=3.11"
 
 dependencies = [
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.30",
-    "websockets>=12",
-    "numpy>=1.26",
-    "faster-whisper>=1.0",
+    "fastapi==0.141.1",
+    "uvicorn[standard]==0.52.4",
+    "websockets==17.0.1",
+    "numpy==2.2.5",
+    "faster-whisper==1.2.1",
+    "google-cloud-storage==3.18.2",
+    "google-cloud-pubsub==2.44.1",
+    "httpx==0.28.1",
+    "jiwer==4.0.0",
 ]
 
 [dependency-groups]

@@ -48,6 +48,22 @@ Confirmed live resources, by project (`gcloud compute instances list` / `gcloud 
 - Pub/Sub topic: `meeting-transcripts` (note the actual name — code/docs elsewhere refer to the `meeting.completed` *event*, which is published to this topic).
 - GCS bucket: `vmtb-transcripts` (`asia-southeast1`) — where `transcript-worker` uploads `transcript-v{n}.{json,txt}`.
 
+**Issue #107 target state — not yet provisioned as of this PR (provision after merge using `docs/MEETING_TRANSCRIPTION_PIPELINE.md`):**
+
+- GCS bucket `vmtb-meeting-audio` (`asia-south1`, Mumbai, Standard, uniform
+  bucket-level access, public access prevention enforced, versioning off,
+  soft delete off, lifecycle delete at age 7 days). Private meeting audio
+  pieces live under `meetings/<meeting_id>/<tag>/<start_ms>.wav` and the
+  benchmark input under `bench/`.
+- Cloud Run job `meeting-transcribe-job` (`asia-southeast1`, 1× L4, 4 vCPU,
+  16 GiB, runtime service account `vmtb-services@vmtb-new.iam.gserviceaccount.com`,
+  image built from `stt-service/Dockerfile`, entry point `python -m app.batch`).
+- Relay `opus-transcriber-proxy` (`PROVIDER=record`) installed on `jitsi-vm`
+  as systemd service `vmtb-relay.service`, listening on `127.0.0.1:8095`, with
+  VM service account `vmtb-meeting-relay@vmtb-new.iam.gserviceaccount.com`.
+  The Cloud Run `opus-transcriber-proxy` and `stt-service` remain deployed but
+  unused as the rollback path.
+
 **Practical implication:** for meetings/transcription *and* for the anonymization OCR the converter calls today, your `gcloud` context is **`vmtb-new`**. The old `vmtb` project only matters for the previous OCR trigger/job (the rollback target) and the old meeting VM. Which OCR trigger is live is whatever `VMTB-CONVERT-DOC2PNG-V2`'s `OCR_TRIGGER_URL` says — check it rather than trusting this page. Don't assume a resource exists in the project you happen to be looking at — check.
 
 ## AWS: one account, two unrelated projects, one dead region
