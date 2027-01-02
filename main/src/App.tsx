@@ -26,6 +26,7 @@ import { SampleBoard } from './pages/SampleBoard';
 import { RoleRoute } from './components/RoleRoute';
 import { decideRoute } from './auth/routeDecision';
 import { ProfileErrorScreen } from './components/ProfileErrorScreen';
+import { LegalDocument } from './components/LegalDocument';
 
 // Root `/`: decides where the visitor goes next via the single shared
 // decideRoute() -- the same function RoleRoute uses (issue #70), so the
@@ -130,6 +131,12 @@ function App() {
               <Route path="/auth/callback" element={<AuthCallback />} />
               <Route path="/forgot-password" element={<ForgotPassword />} />
               <Route path="/reset-password" element={<ResetPassword />} />
+
+              {/* Public legal pages (issue #97): deliberately outside
+                  RoleRoute so they load logged out, linked from signup and
+                  from the in-app footer. */}
+              <Route path="/privacy" element={<LegalDocument doc="privacy" />} />
+              <Route path="/terms" element={<LegalDocument doc="terms" />} />
 
             {/* Clinician (bare paths) */}
             <Route path="/my-cases" element={<RoleRoute allowedRoles={['clinician']}><MyCases /></RoleRoute>} />
